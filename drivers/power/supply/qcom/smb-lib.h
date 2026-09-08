@@ -510,12 +510,6 @@ struct smb_charger {
 	/* safety timer */
 	int chg_prechg_safety_time;
 	int chg_fastchg_safety_time;
-	/* safety timer */
-	int soft_charge_batt_type;
-	struct work_struct soft_charge_work;
-	struct alarm soft_charge_timer;
-	int batt_type;
-	int soft_charge31_LV1_data[4];
 #endif
 };
 

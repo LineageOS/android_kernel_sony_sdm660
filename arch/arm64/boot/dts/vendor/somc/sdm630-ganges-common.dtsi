@@ -12,6 +12,35 @@
 
 #include "battery/charger-ganges-common.dtsi"
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/qcom,qpnp-power-on.h>
+
+&restart {
+	qcom,restart-reason-modes =
+		"bootloader",
+		"recovery",
+		"rtc",
+		"dm-verity device corrupted",
+		"dm-verity enforcing",
+		"keys clear";
+	qcom,restart-reason-imem-values = <
+		0x77665500
+		0x77665502
+		0x77665503
+		0x77665508
+		0x77665509
+		0x7766550a
+	>;
+	qcom,restart-reason-pon-values = <
+		QPNP_PON_RESTART_REASON_BOOTLOADER
+		QPNP_PON_RESTART_REASON_RECOVERY
+		QPNP_PON_RESTART_REASON_RTC
+		QPNP_PON_RESTART_REASON_DMVERITY_CORRUPTED
+		QPNP_PON_RESTART_REASON_DMVERITY_ENFORCE
+		QPNP_PON_RESTART_REASON_KEYS_CLEAR
+	>;
+	qcom,panic-restart-reason-imem = <0xC0DEDEAD>;
+	qcom,panic-restart-reason-pon = <QPNP_PON_RESTART_REASON_KERNEL_PANIC>;
+};
 
 &soc {
 	somc_pinctrl: somc_pinctrl {

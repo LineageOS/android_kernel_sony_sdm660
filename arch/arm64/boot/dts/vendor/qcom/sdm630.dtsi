@@ -512,7 +512,7 @@
 		qcom,summing-threshold = <0x10>;
 	};
 
-	restart@10ac000 {
+	restart: restart@10ac000 {
 		compatible = "qcom,pshold";
 		reg = <0x10ac000 0x4>,
 		      <0x1fd3000 0x4>;

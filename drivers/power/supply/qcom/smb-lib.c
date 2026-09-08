@@ -6495,6 +6495,10 @@ static void smblib_iio_deinit(struct smb_charger *chg)
 		iio_channel_release(chg->iio.usbin_v_chan);
 	if (!IS_ERR_OR_NULL(chg->iio.batt_i_chan))
 		iio_channel_release(chg->iio.batt_i_chan);
+#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
+	if (!IS_ERR_OR_NULL(chg->iio.skin_temp_chan))
+		iio_channel_release(chg->iio.skin_temp_chan);
+#endif
 }
 
 int smblib_init(struct smb_charger *chg)
@@ -6537,22 +6541,20 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->usb_removal_work, smblib_somc_removal_work);
 
 	/* register input device */
-	chg->usb_removal_input = input_allocate_device();
+	chg->usb_removal_input = devm_input_allocate_device(chg->dev);
 	if (!chg->usb_removal_input) {
 		dev_err(chg->dev,
 			"can't allocate unplug virtual button\n");
-		rc = -ENOMEM;
-		return rc;
+		return -ENOMEM;
 	}
 	input_set_capability(chg->usb_removal_input, EV_KEY, KEY_F24);
 	chg->usb_removal_input->name = "SOMC USB Removal";
-	chg->usb_removal_input->dev.parent = chg->dev;
 
 	rc = input_register_device(chg->usb_removal_input);
 	if (rc) {
 		dev_err(chg->dev,
-			"can't register power key: %d\n", rc);
-		rc = -ENOMEM;
+			"can't register unplug virtual button: %d\n", rc);
+		chg->usb_removal_input = NULL;
 		return rc;
 	}
 #endif
@@ -6632,6 +6634,12 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_work_sync(&chg->legacy_detection_work);
 		cancel_delayed_work_sync(&chg->uusb_otg_work);
 		cancel_delayed_work_sync(&chg->bb_removal_work);
+#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
+		cancel_work_sync(&chg->fake_charging_work);
+		cancel_work_sync(&chg->thermal_fake_charging_work);
+		cancel_delayed_work_sync(&chg->smart_charge_wdog_work);
+		cancel_delayed_work_sync(&chg->usb_removal_work);
+#endif
 		power_supply_unreg_notifier(&chg->nb);
 		smblib_destroy_votables(chg);
 		qcom_step_chg_deinit();
@@ -6646,7 +6654,7 @@ int smblib_deinit(struct smb_charger *chg)
 
 #if defined(CONFIG_SOMC_CHARGER_EXTENSION)
 	if (chg->usb_removal_input) {
-		input_free_device(chg->usb_removal_input);
+		input_unregister_device(chg->usb_removal_input);
 		chg->usb_removal_input = NULL;
 	}
 	if (chg->usb_removal_wakelock.enabled) {
@@ -6671,12 +6679,12 @@ void smblib_somc_thermal_fcc_change(struct smb_charger *chg)
 
 	smblib_dbg(chg, PR_MISC, "thermal fcc change lv=%d\n", lv);
 
-	if (IS_ERR_OR_NULL(chg->thermal_fcc_ua)) {
+	if (!chg->thermal_fcc_ua) {
 		smblib_dbg(chg, PR_MISC, "thermal fcc table is NULL\n");
 		return;
 	}
 
-	if (lv > chg->thermal_fcc_levels - 1) {
+	if (lv < 0 || lv >= chg->thermal_fcc_levels) {
 		smblib_dbg(chg, PR_MISC, "thermal lv is out of range\n");
 		return;
 	}
@@ -6703,21 +6711,21 @@ void smblib_somc_thermal_icl_change(struct smb_charger *chg)
 	mutex_lock(&chg->thermal_lock);
 	smblib_dbg(chg, PR_MISC, "thermal icl change lv=%d\n", lv);
 
-	if (IS_ERR_OR_NULL(chg->thermal_lo_volt_icl_ua) ||
-	    IS_ERR_OR_NULL(chg->thermal_hi_volt_icl_ua)) {
+	if (!chg->thermal_lo_volt_icl_ua || !chg->thermal_hi_volt_icl_ua) {
 		smblib_dbg(chg, PR_MISC, "thermal icl table is NULL\n");
 		goto unlock;
 	}
 
-	if (lv > chg->thermal_lo_volt_icl_levels - 1 ||
-	    lv > chg->thermal_hi_volt_icl_levels - 1) {
+	if (lv < 0 ||
+	    lv >= chg->thermal_lo_volt_icl_levels ||
+	    lv >= chg->thermal_hi_volt_icl_levels) {
 		smblib_dbg(chg, PR_MISC, "thermal lv is out of range\n");
 		goto unlock;
 	}
 
 	if (chg->thermal_lo_volt_icl_levels !=
 				chg->thermal_hi_volt_icl_levels) {
-		smblib_dbg(chg, PR_MISC, "thermal table size missmatch\n");
+		smblib_dbg(chg, PR_MISC, "thermal table size mismatch\n");
 		goto unlock;
 	}
 
@@ -6790,7 +6798,6 @@ void smblib_somc_thermal_icl_change(struct smb_charger *chg)
 	vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, true, icl);
 unlock:
 	mutex_unlock(&chg->thermal_lock);
-	return;
 }
 
 void smblib_somc_set_low_batt_suspend_en(struct smb_charger *chg)
@@ -7068,18 +7075,9 @@ void smblib_somc_handle_jeita_step_fv(struct smb_charger *chg, int val)
 	chg->step_fv_ua = val;
 }
 
-#define FV_JEITA_WARM_RB_WA_EXIT_THRESH_UV	200000
-#define JEITA_FAKE_CARGING_TIME_MS		500
 void smblib_somc_handle_profile_fv(struct smb_charger *chg, int val)
 {
-	bool fv_decreased = false;
-
 	if (val < chg->batt_profile_fv_uv)
-		fv_decreased = true;
-	else
-		fv_decreased = false;
-
-	if (fv_decreased)
 		smblib_somc_handle_profile_fv_rb(chg, true);
 
 	smblib_dbg(chg, PR_SOMC, "set fv:%d\n", val);

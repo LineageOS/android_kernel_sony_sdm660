@@ -12,10 +12,23 @@ Required Properties:
 Optional Properties:
 -qcom,force-warm-reboot: Issue a warm reboot, even for the traditional cases
 				where hard reboot is issued.
+-qcom,restart-reason-modes: Reboot command strings that need explicit restart
+			    cookies for bootloader/PMIC consumption.
+-qcom,restart-reason-imem-values: IMEM restart reason values, one per entry in
+				  qcom,restart-reason-modes.
+-qcom,restart-reason-pon-values: PMIC PON restart reason values, one per entry
+				 in qcom,restart-reason-modes.
+-qcom,panic-restart-reason-imem: IMEM restart reason value written on panic.
+-qcom,panic-restart-reason-pon: PMIC PON restart reason value written on panic.
 
 Example:
 
 	restart@fc4ab000 {
 		compatible = "qcom,pshold";
 		reg = <0xfc4ab000 0x4>;
+		qcom,restart-reason-modes =
+			"bootloader",
+			"recovery";
+		qcom,restart-reason-imem-values = <0x77665500 0x77665502>;
+		qcom,restart-reason-pon-values = <0x03 0x02>;
 	};

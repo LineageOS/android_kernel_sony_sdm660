@@ -91,7 +91,10 @@ static const char * const power_supply_usbc_text[] = {
 };
 
 static const char * const power_supply_usbc_pr_text[] = {
-	"none", "dual power role", "sink", "source", "sink_delay"
+	"none", "dual power role", "sink", "source",
+#ifdef CONFIG_SOMC_CHARGER_EXTENSION
+	"sink_delay",
+#endif
 };
 
 static const char * const power_supply_typec_src_rp_text[] = {

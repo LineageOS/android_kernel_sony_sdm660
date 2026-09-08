@@ -258,11 +258,46 @@ ATTRIBUTE_GROUPS(smb2);
 #define BITE_WDOG_TIMEOUT_8S		0x3
 #define BARK_WDOG_TIMEOUT_MASK		GENMASK(3, 2)
 #define BARK_WDOG_TIMEOUT_SHIFT		2
+
+#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
+static int smb2_parse_somc_thermal_table(struct smb_charger *chg,
+					 const char *prop, int **table,
+					 int *levels)
+{
+	struct device_node *node = chg->dev->of_node;
+	int count, rc;
+
+	count = of_property_count_u32_elems(node, prop);
+	if (count == -EINVAL) {
+		dev_err(chg->dev, "Couldn't find %s table\n", prop);
+		return 0;
+	}
+	if (count < 0)
+		return count;
+
+	*table = devm_kcalloc(chg->dev, count, sizeof(**table), GFP_KERNEL);
+	if (!*table)
+		return -ENOMEM;
+
+	rc = of_property_read_u32_array(node, prop, *table, count);
+	if (rc < 0) {
+		dev_err(chg->dev, "Couldn't read %s rc = %d\n", prop, rc);
+		return rc;
+	}
+
+	*levels = count;
+	return 0;
+}
+#endif
+
 static int smb2_parse_dt(struct smb2 *chip)
 {
 	struct smb_charger *chg = &chip->chg;
 	struct device_node *node = chg->dev->of_node;
-	int rc, byte_len;
+	int rc;
+#if !defined(CONFIG_SOMC_CHARGER_EXTENSION)
+	int byte_len;
+#endif
 
 	if (!node) {
 		pr_err("device tree node missing\n");
@@ -338,66 +373,23 @@ static int smb2_parse_dt(struct smb2 *chip)
 		chip->dt.wipower_max_uw = -EINVAL;
 
 #if defined(CONFIG_SOMC_CHARGER_EXTENSION)
-	if (of_find_property(node, "somc,thermal-fcc-ua", &byte_len)) {
-		chg->thermal_fcc_ua = devm_kzalloc(chg->dev, byte_len,
-			GFP_KERNEL);
+	rc = smb2_parse_somc_thermal_table(chg, "somc,thermal-fcc-ua",
+					   &chg->thermal_fcc_ua,
+					   &chg->thermal_fcc_levels);
+	if (rc < 0)
+		return rc;
 
-		if (chg->thermal_fcc_ua == NULL)
-			return -ENOMEM;
+	rc = smb2_parse_somc_thermal_table(chg, "somc,thermal-lo-volt-icl-ua",
+					   &chg->thermal_lo_volt_icl_ua,
+					   &chg->thermal_lo_volt_icl_levels);
+	if (rc < 0)
+		return rc;
 
-		chg->thermal_fcc_levels = byte_len / sizeof(u32);
-		rc = of_property_read_u32_array(node,
-				"somc,thermal-fcc-ua",
-				chg->thermal_fcc_ua,
-				chg->thermal_fcc_levels);
-		if (rc < 0) {
-			dev_err(chg->dev,
-				"Couldn't read threm limits rc = %d\n", rc);
-			return rc;
-		}
-	} else {
-		pr_err("Coudn't find thermal-fcc-ua table\n");
-	}
-	if (of_find_property(node, "somc,thermal-lo-volt-icl-ua", &byte_len)) {
-		chg->thermal_lo_volt_icl_ua = devm_kzalloc(chg->dev,
-							byte_len, GFP_KERNEL);
-
-		if (chg->thermal_lo_volt_icl_ua == NULL)
-			return -ENOMEM;
-
-		chg->thermal_lo_volt_icl_levels = byte_len / sizeof(u32);
-		rc = of_property_read_u32_array(node,
-				"somc,thermal-lo-volt-icl-ua",
-				chg->thermal_lo_volt_icl_ua,
-				chg->thermal_lo_volt_icl_levels);
-		if (rc < 0) {
-			dev_err(chg->dev,
-				"Couldn't read threm limits rc = %d\n", rc);
-			return rc;
-		}
-	} else {
-		pr_err("Coudn't find thermal-lo-volt-icl-ua table\n");
-	}
-	if (of_find_property(node, "somc,thermal-hi-volt-icl-ua", &byte_len)) {
-		chg->thermal_hi_volt_icl_ua = devm_kzalloc(chg->dev,
-							byte_len, GFP_KERNEL);
-
-		if (chg->thermal_hi_volt_icl_ua == NULL)
-			return -ENOMEM;
-
-		chg->thermal_hi_volt_icl_levels = byte_len / sizeof(u32);
-		rc = of_property_read_u32_array(node,
-				"somc,thermal-hi-volt-icl-ua",
-				chg->thermal_hi_volt_icl_ua,
-				chg->thermal_hi_volt_icl_levels);
-		if (rc < 0) {
-			dev_err(chg->dev,
-				"Couldn't read threm limits rc = %d\n", rc);
-			return rc;
-		}
-	} else {
-		pr_err("Coudn't find thermal-hi-volt-icl-ua table\n");
-	}
+	rc = smb2_parse_somc_thermal_table(chg, "somc,thermal-hi-volt-icl-ua",
+					   &chg->thermal_hi_volt_icl_ua,
+					   &chg->thermal_hi_volt_icl_levels);
+	if (rc < 0)
+		return rc;
 
 	rc = of_property_read_u32(node, "somc,fake-charging-temp-level",
 					&chg->fake_charging_temp_level);
@@ -484,7 +476,6 @@ static int smb2_parse_dt(struct smb2 *chip)
 	if (rc < 0)
 		chg->high_voltage_icl_ua = -EINVAL;
 
-/*safety timer*/
 	rc = of_property_read_u32(node, "qcom,prechg-safety-time",
 				&chg->chg_prechg_safety_time);
 	if (rc < 0)
@@ -494,7 +485,6 @@ static int smb2_parse_dt(struct smb2 *chip)
 				&chg->chg_fastchg_safety_time);
 	if (rc < 0)
 		chg->chg_fastchg_safety_time = FAST_CHARGE_SAFETY_TIMER_TMOUT_1536MIN;
-/*safety timer*/
 #endif
 
 	return 0;
@@ -1907,112 +1897,6 @@ static int smb2_disable_typec(struct smb_charger *chg)
 
 	return rc;
 }
-
-#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
-unsigned int SC30_aging_level = 0;
-unsigned int SC31_aging_level = 0;
-
-#define SC31_LV1_FLOAT_VOLTAGE  4360000  // 4357
-#define SC31_LV1_CC_CV_VOLTAGE  4347000
-#define SC31_LV1_RECHARGE_VOLTAGE  4260000
-#define SC31_LV2_FLOAT_VOLTAGE  4340000 //4335
-#define SC31_LV2_CC_CV_VOLTAGE  4325000
-#define SC31_LV2_RECHARGE_VOLTAGE  4240000
-
-#define SC30_LV1_FLOAT_VOLTAGE  4300000 //4297
-#define SC30_LV1_CC_CV_VOLTAGE  4287000
-#define SC30_LV1_RECHARGE_VOLTAGE  4200000
-
-int set_soft_charge31_mode(struct smb_charger *chg, unsigned int determinate_aging_level)
-{
-	union power_supply_propval pval = {0, };
-    int rc;
-
-	chg->bms_psy = power_supply_get_by_name("bms");
-	if (!chg->bms_psy) {
-		pr_err("[SC]%s() : bms psy not found\n", __func__);
-		return false;
-	}
-
-	if (determinate_aging_level == 1) {
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, SC31_LV1_FLOAT_VOLTAGE);
-		pval.intval = SC31_LV1_CC_CV_VOLTAGE;
-		rc = power_supply_set_property(chg->bms_psy, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
-			&pval);
-		 if (rc < 0) {
-			pr_err("[SC]%s():  Couldn't set POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE , rc=%d\n",
-				__func__, rc);
-		}
-		pval.intval = SC31_LV1_RECHARGE_VOLTAGE;
-		rc = power_supply_set_property(chg->bms_psy, POWER_SUPPLY_PROP_RECHARGE_VOLTAGE,
-			&pval);
-		 if (rc < 0) {
-			pr_err("[SC]%s():  Couldn't set POWER_SUPPLY_PROP_RECHARGE_VOLTAGE , rc=%d\n",
-				__func__, rc);
-		}
-		pr_debug("[SC]%s() determinate_aging_level %d\n", __func__, determinate_aging_level);
-	} else if (determinate_aging_level == 2) {
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, SC31_LV2_FLOAT_VOLTAGE);
-		pval.intval = SC31_LV2_CC_CV_VOLTAGE;
-		rc = power_supply_set_property(chg->bms_psy, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
-			&pval);
-		 if (rc < 0) {
-			pr_err("[SC]%s():  Couldn't set POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE , rc=%d\n",
-				__func__, rc);
-		}
-		pval.intval = SC31_LV2_RECHARGE_VOLTAGE;
-		rc = power_supply_set_property(chg->bms_psy, POWER_SUPPLY_PROP_RECHARGE_VOLTAGE,
-			&pval);
-		 if (rc < 0) {
-			pr_err("[SC]%s():  Couldn't set POWER_SUPPLY_PROP_RECHARGE_VOLTAGE , rc=%d\n",
-				__func__, rc);
-		}
-
-		pr_debug("[SC]%s() determinate_aging_level %d\n", __func__, determinate_aging_level);
-	} else {
-		pr_debug("[SC]%s() not limit aging level , determinate_aging_level %d\n", __func__, determinate_aging_level);
-	}
-	SC31_aging_level = determinate_aging_level;
-
-	return true;
-}
-
-int set_soft_charge30_mode(struct smb_charger *chg, unsigned int determinate_aging_level)
-{
-	union power_supply_propval pval = {0, };
-    int rc;
-
-	chg->bms_psy = power_supply_get_by_name("bms");
-	if (!chg->bms_psy) {
-		pr_err("[SC]%s() : bms psy not found\n", __func__);
-		return false;
-	}
-
-	if (determinate_aging_level == 1) {
-		vote(chg->fv_votable, BATT_PROFILE_VOTER, true, SC30_LV1_FLOAT_VOLTAGE);
-		pval.intval = SC30_LV1_CC_CV_VOLTAGE;
-		rc = power_supply_set_property(chg->bms_psy, POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
-			&pval);
-		 if (rc < 0) {
-			pr_err("[SC]%s():  Couldn't set POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE , rc=%d\n",
-				__func__, rc);
-		}
-		pval.intval = SC30_LV1_RECHARGE_VOLTAGE;
-		rc = power_supply_set_property(chg->bms_psy, POWER_SUPPLY_PROP_RECHARGE_VOLTAGE,
-			&pval);
-		 if (rc < 0) {
-			pr_err("[SC]%s():  Couldn't set POWER_SUPPLY_PROP_RECHARGE_VOLTAGE , rc=%d\n",
-				__func__, rc);
-		}
-		pr_debug("[SC]%s() determinate_aging_level %d\n", __func__, determinate_aging_level);
-	} else {
-		pr_debug("[SC]%s() not limit aging level , determinate_aging_level %d\n", __func__, determinate_aging_level);
-	}
-	SC30_aging_level = determinate_aging_level;
-
-	return true;
-}
-#endif
 
 static int smb2_init_hw(struct smb2 *chip)
 {
@@ -3738,6 +3622,7 @@ static int smb2_probe(struct platform_device *pdev)
 cleanup:
 #if defined(CONFIG_SOMC_CHARGER_EXTENSION)
 	somc_usb_unregister(chg);
+	smb2_somc_remove_sysfs_entries(chg->dev);
 #endif
 	smb2_free_interrupts(chg);
 	if (chg->batt_psy)

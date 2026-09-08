@@ -48,6 +48,52 @@
 #define KASLR_OFFSET_PROP "qcom,msm-imem-kaslr_offset"
 #define KASLR_OFFSET_BIT_MASK	0x00000000FFFFFFFF
 
+#define RESTART_REASON_NONE			0x00000000
+#define RESTART_REASON_NORMAL			0x77665501
+#define RESTART_REASON_BOOTLOADER		0x77665500
+#define RESTART_REASON_RECOVERY			0x77665502
+#define RESTART_REASON_RTC			0x77665503
+#define RESTART_REASON_DMVERITY_CORRUPTED	0x77665508
+#define RESTART_REASON_DMVERITY_ENFORCE		0x77665509
+#define RESTART_REASON_KEYS_CLEAR		0x7766550a
+#define RESTART_REASON_KERNEL_PANIC		0xC0DEDEAD
+#define RESTART_REASON_RECOVERY_BOOT		0xABADF00D
+#define RESTART_REASON_OEM			0x6f656d00
+#define RESTART_REASON_OEM_MASK			0xff
+
+#define RESTART_REASON_MODES_PROP	"qcom,restart-reason-modes"
+#define RESTART_REASON_IMEM_PROP	"qcom,restart-reason-imem-values"
+#define RESTART_REASON_PON_PROP		"qcom,restart-reason-pon-values"
+#define PANIC_RESTART_REASON_IMEM_PROP	"qcom,panic-restart-reason-imem"
+#define PANIC_RESTART_REASON_PON_PROP	"qcom,panic-restart-reason-pon"
+
+struct msm_restart_reason {
+	const char *cmd;
+	u32 imem;
+	enum pon_restart_reason pon;
+};
+
+static const struct msm_restart_reason default_restart_reasons[] = {
+	{ "bootloader", RESTART_REASON_BOOTLOADER,
+		PON_RESTART_REASON_BOOTLOADER },
+	{ "recovery", RESTART_REASON_RECOVERY, PON_RESTART_REASON_RECOVERY },
+	{ "rtc", RESTART_REASON_RTC, PON_RESTART_REASON_RTC },
+	{ "dm-verity device corrupted", RESTART_REASON_DMVERITY_CORRUPTED,
+		PON_RESTART_REASON_DMVERITY_CORRUPTED },
+	{ "dm-verity enforcing", RESTART_REASON_DMVERITY_ENFORCE,
+		PON_RESTART_REASON_DMVERITY_ENFORCE },
+	{ "keys clear", RESTART_REASON_KEYS_CLEAR,
+		PON_RESTART_REASON_KEYS_CLEAR },
+};
+
+static const struct msm_restart_reason *restart_reasons =
+	default_restart_reasons;
+static int restart_reasons_count = ARRAY_SIZE(default_restart_reasons);
+static struct msm_restart_reason panic_restart_reason = {
+	.imem = RESTART_REASON_KERNEL_PANIC,
+	.pon = PON_RESTART_REASON_KERNEL_PANIC,
+};
+
 static int restart_mode;
 static void *restart_reason, *dload_type_addr;
 static bool scm_pmic_arbiter_disable_supported;
@@ -241,6 +287,126 @@ static void free_dload_mode_mem(void)
 {
 	iounmap(emergency_dload_mode_addr);
 	iounmap(dload_mode_addr);
+}
+
+static void msm_write_restart_reason(u32 reason)
+{
+	if (restart_reason)
+		__raw_writel(reason, restart_reason);
+}
+
+static bool msm_restart_reason_cmd_matches(const struct msm_restart_reason *r,
+					   const char *cmd)
+{
+	if (!strcmp(r->cmd, "bootloader"))
+		return !strncmp(cmd, r->cmd, strlen(r->cmd));
+	if (!strcmp(r->cmd, "recovery"))
+		return !strncmp(cmd, r->cmd, strlen(r->cmd));
+
+	return !strcmp(cmd, r->cmd);
+}
+
+static const struct msm_restart_reason *msm_restart_reason_find(const char *cmd)
+{
+	int i;
+
+	for (i = 0; i < restart_reasons_count; i++) {
+		if (msm_restart_reason_cmd_matches(&restart_reasons[i], cmd))
+			return &restart_reasons[i];
+	}
+
+	return NULL;
+}
+
+static void msm_restart_reason_apply(const struct msm_restart_reason *reason)
+{
+	qpnp_pon_set_restart_reason(reason->pon);
+	msm_write_restart_reason(reason->imem);
+}
+
+static void msm_restart_reason_apply_oem(const char *cmd)
+{
+	unsigned long code;
+	enum pon_restart_reason pon_reason = PON_RESTART_REASON_UNKNOWN;
+	int ret;
+
+	ret = kstrtoul(cmd + 4, 16, &code);
+	if (ret)
+		return;
+
+	switch (code & RESTART_REASON_OEM_MASK) {
+	case 'N':
+		pon_reason = PON_RESTART_REASON_SYSTEM;
+		break;
+	case 'S':
+		pon_reason = PON_RESTART_REASON_XFL;
+		break;
+	case 'P':
+		pon_reason = PON_RESTART_REASON_OEM_P;
+		break;
+	}
+
+	if (pon_reason != PON_RESTART_REASON_UNKNOWN)
+		qpnp_pon_set_restart_reason(pon_reason);
+
+	msm_write_restart_reason(RESTART_REASON_OEM |
+				 (code & RESTART_REASON_OEM_MASK));
+}
+
+static int msm_restart_reason_parse_dt(struct device *dev)
+{
+	struct device_node *node = dev->of_node;
+	const char *modes_prop = RESTART_REASON_MODES_PROP;
+	const char *imem_prop = RESTART_REASON_IMEM_PROP;
+	const char *pon_prop = RESTART_REASON_PON_PROP;
+	struct msm_restart_reason *reasons;
+	int count, imem_count, pon_count;
+	int i, ret;
+	u32 pon;
+
+	count = of_property_count_strings(node, modes_prop);
+	if (count == -EINVAL)
+		return 0;
+	if (count < 0)
+		return count;
+
+	imem_count = of_property_count_u32_elems(node, imem_prop);
+	pon_count = of_property_count_u32_elems(node, pon_prop);
+	if (imem_count != count || pon_count != count) {
+		dev_err(dev, "restart reason DT arrays differ in length\n");
+		return -EINVAL;
+	}
+
+	reasons = devm_kcalloc(dev, count, sizeof(*reasons), GFP_KERNEL);
+	if (!reasons)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		ret = of_property_read_string_index(node, modes_prop, i, &reasons[i].cmd);
+		if (ret)
+			return ret;
+
+		ret = of_property_read_u32_index(node, imem_prop, i, &reasons[i].imem);
+		if (ret)
+			return ret;
+
+		ret = of_property_read_u32_index(node, pon_prop, i, &pon);
+		if (ret)
+			return ret;
+
+		reasons[i].pon = pon;
+	}
+
+	restart_reasons = reasons;
+	restart_reasons_count = count;
+
+	of_property_read_u32(node, PANIC_RESTART_REASON_IMEM_PROP,
+			     &panic_restart_reason.imem);
+	ret = of_property_read_u32(node, PANIC_RESTART_REASON_PON_PROP, &pon);
+	if (!ret)
+		panic_restart_reason.pon = pon;
+
+	return 0;
 }
 
 static void *map_prop_mem(const char *propname)
@@ -502,65 +668,29 @@ static void msm_restart_prepare(const char *cmd)
 
 	if (in_panic) {
 		u32 prev_reason;
-		prev_reason = __raw_readl(restart_reason);
-		if (prev_reason != 0xABADF00D) {
-			__raw_writel(0xC0DEDEAD, restart_reason);
-			qpnp_pon_set_restart_reason(PON_RESTART_REASON_KERNEL_PANIC);
-		}
-	} else if (cmd != NULL) {
-		if (!strncmp(cmd, "bootloader", 10)) {
-			qpnp_pon_set_restart_reason(
-				PON_RESTART_REASON_BOOTLOADER);
-			__raw_writel(0x77665500, restart_reason);
-		} else if (!strncmp(cmd, "recovery", 8)) {
-			qpnp_pon_set_restart_reason(
-				PON_RESTART_REASON_RECOVERY);
-			__raw_writel(0x77665502, restart_reason);
-		} else if (!strcmp(cmd, "rtc")) {
-			qpnp_pon_set_restart_reason(
-				PON_RESTART_REASON_RTC);
-			__raw_writel(0x77665503, restart_reason);
-		} else if (!strcmp(cmd, "dm-verity device corrupted")) {
-			qpnp_pon_set_restart_reason(
-				PON_RESTART_REASON_DMVERITY_CORRUPTED);
-			__raw_writel(0x77665508, restart_reason);
-		} else if (!strcmp(cmd, "dm-verity enforcing")) {
-			qpnp_pon_set_restart_reason(
-				PON_RESTART_REASON_DMVERITY_ENFORCE);
-			__raw_writel(0x77665509, restart_reason);
-		} else if (!strcmp(cmd, "keys clear")) {
-			qpnp_pon_set_restart_reason(
-				PON_RESTART_REASON_KEYS_CLEAR);
-			__raw_writel(0x7766550a, restart_reason);
-		} else if (!strncmp(cmd, "oem-", 4)) {
-			unsigned long code;
-			int ret;
 
-			ret = kstrtoul(cmd + 4, 16, &code);
-			if (!ret) {
-				if ((code & 0xff) == 'N') {
-					qpnp_pon_set_restart_reason(
-						PON_RESTART_REASON_SYSTEM);
-				} else if ((code & 0xff) == 'S') {
-					qpnp_pon_set_restart_reason(
-						PON_RESTART_REASON_XFL);
-				} else if ((code & 0xff) == 'P') {
-					qpnp_pon_set_restart_reason(
-						PON_RESTART_REASON_OEM_P);
-				}
-				__raw_writel(0x6f656d00 | (code & 0xff),
-					     restart_reason);
-			}
+		prev_reason = restart_reason ?
+			__raw_readl(restart_reason) : RESTART_REASON_NONE;
+		if (prev_reason != RESTART_REASON_RECOVERY_BOOT)
+			msm_restart_reason_apply(&panic_restart_reason);
+	} else if (cmd != NULL) {
+		const struct msm_restart_reason *reason;
+
+		reason = msm_restart_reason_find(cmd);
+		if (reason) {
+			msm_restart_reason_apply(reason);
+		} else if (!strncmp(cmd, "oem-", 4)) {
+			msm_restart_reason_apply_oem(cmd);
 #if 0
 		} else if (!strncmp(cmd, "edl", 3)) {
 			enable_emergency_dload_mode();
 #endif
 		} else {
-			__raw_writel(0x77665501, restart_reason);
+			msm_write_restart_reason(RESTART_REASON_NORMAL);
 			qpnp_pon_set_restart_reason(PON_RESTART_REASON_UNKNOWN);
 		}
 	} else {
-		__raw_writel(0x77665501, restart_reason);
+		msm_write_restart_reason(RESTART_REASON_NORMAL);
 		qpnp_pon_set_restart_reason(PON_RESTART_REASON_UNKNOWN);
 	}
 
@@ -639,6 +769,10 @@ static int msm_restart_probe(struct platform_device *pdev)
 	struct resource *mem;
 	struct device_node *np;
 	int ret = 0;
+
+	ret = msm_restart_reason_parse_dt(dev);
+	if (ret)
+		return ret;
 
 	setup_dload_mode_support();
 

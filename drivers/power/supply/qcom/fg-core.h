@@ -17,7 +17,6 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
-#include <linux/alarmtimer.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
@@ -26,9 +25,6 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/pmic-voter.h>
-#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
-#include <linux/alarmtimer.h>
-#endif
 
 #define fg_dbg(fg, reason, fmt, ...)			\
 	do {							\

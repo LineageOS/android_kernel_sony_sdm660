@@ -6650,6 +6650,10 @@ static int fg_parse_dt(struct fg_gen3_chip *chip)
 	return 0;
 }
 
+#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
+static void fg_somc_remove_sysfs_entries(struct device *dev);
+#endif
+
 static void fg_cleanup(struct fg_gen3_chip *chip)
 {
 	struct fg_dev *fg = &chip->fg;
@@ -6665,6 +6669,15 @@ static void fg_cleanup(struct fg_gen3_chip *chip)
 	cancel_work_sync(&fg->status_change_work);
 	cancel_work_sync(&fg->esr_filter_work);
 	cancel_delayed_work_sync(&chip->pl_enable_work);
+#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
+	cancel_delayed_work_sync(&fg->full_delay_work);
+	cancel_delayed_work_sync(&fg->somc_jeita_step_charge_work);
+	fg_somc_remove_sysfs_entries(fg->dev);
+	if (fg->step_ws) {
+		wakeup_source_unregister(fg->step_ws);
+		fg->step_ws = NULL;
+	}
+#endif
 
 	fg_unregister_interrupts(fg, chip, FG_GEN3_IRQ_MAX);
 	alarm_try_to_cancel(&fg->esr_filter_alarm);
@@ -7276,11 +7289,6 @@ static const struct dev_pm_ops fg_gen3_pm_ops = {
 static int fg_gen3_remove(struct platform_device *pdev)
 {
 	struct fg_gen3_chip *chip = dev_get_drvdata(&pdev->dev);
-
-#if defined(CONFIG_SOMC_CHARGER_EXTENSION)
-	struct fg_dev *fg = &chip->fg;
-	fg_somc_remove_sysfs_entries(fg->dev);
-#endif
 
 	fg_cleanup(chip);
 	return 0;
