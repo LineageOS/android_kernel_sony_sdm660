@@ -32,13 +32,11 @@
 
 	s5712 {
 		compatible = "s5712-switch";
-		interrupt-parent = <&tlmm>;
-		interrupts = <75 0x3>;
-		//vddio-supply = <&pm660l_l14>;
-		linux,gpio-int = <&tlmm 75 0x1>;
-		linux,wakeup;
-		linux,min-uv = <1700000>;
-		linux,max-uv = <1900000>;
+		vddio-supply = <&pm660_l14>;
+		interrupt-gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
+		vddio-min-microvolt = <1700000>;
+		vddio-max-microvolt = <1900000>;
+		wakeup-source;
 	};
 
 	mdss_dsi: qcom,mdss_dsi@0 {
