@@ -30,1012 +30,666 @@
 *
 */
 
-
-#include <linux/interrupt.h>
-#ifdef CONFIG_OF
-#include <linux/of.h>
-#include <linux/of_address.h>
-#include <linux/of_irq.h>
-#endif
-
-#include <linux/gpio.h>
-#include <linux/mutex.h>
-#include <linux/list.h>
-
-//#include <mach/gpio.h>
-//#include <plat/gpio-cfg.h>
-#include <linux/clk.h>
+#include <linux/atomic.h>
+#include <linux/cdev.h>
+#include <linux/compat.h>
 #include <linux/delay.h>
-#include <linux/gpio.h>
+#include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/gpio/consumer.h>
 #include <linux/interrupt.h>
-#include <linux/kernel.h>
+#include <linux/irq.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_gpio.h>
+#include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/poll.h>
 #include <linux/regulator/consumer.h>
-#include <linux/spi/spi.h>
-#include <soc/qcom/scm.h>
+#include <linux/timer.h>
+#include <linux/uaccess.h>
+
 #include <linux/cei_hw_id.h>
 
-#include <linux/device.h>
-#include <linux/timer.h>
 #include "et510.h"
 
-struct wakeup_source *et510_wake_lock;
+#define ET510_DRV_NAME			"et510"
+#define ET510_CLASS_NAME		"et510"
+#define ET510_DEV_NAME			"esfp0"
+#define ET510_WAKE_HOLD_MS		1500
+#define ET510_VOLTAGE_UV		3300000
+#define ET510_LOAD_UA			6000
 
-#define FP_SPI_DEBUG
-#define EDGE_TRIGGER_FALLING    0x0
-#define	EDGE_TRIGGER_RAISING    0x1
-#define	LEVEL_TRIGGER_LOW       0x2
-#define	LEVEL_TRIGGER_HIGH      0x3
+#define EDGE_TRIGGER_FALLING		0
+#define EDGE_TRIGGER_RISING		1
+#define LEVEL_TRIGGER_LOW		2
+#define LEVEL_TRIGGER_HIGH		3
 
-#if 0
-#ifdef FP_SPI_DEBUG
-#define DEBUG_PRINT(fmt, args...)	pr_err(fmt, ## args)
-#else
-/* Don't do anything in release builds */
-#define DEBUG_PRINT(fmt, args...)
+struct et510_ioctl_trigger {
+	int int_mode;
+	int detect_period;
+	int detect_threshold;
+};
+
+struct et510_data {
+	struct device *dev;
+	struct kref ref;
+	struct mutex lock;
+	wait_queue_head_t waitq;
+	struct timer_list detect_timer;
+	struct regulator *vcc;
+	struct gpio_desc *reset_gpio;
+	struct gpio_desc *irq_gpio;
+	struct cdev cdev;
+	struct device *char_dev;
+
+	atomic_t edge_count;
+	atomic_t finger_on;
+	atomic_t abort_pending;
+
+	dev_t devt;
+	int irq;
+	int irq_mode;
+	int detect_period;
+	int detect_threshold;
+
+	bool powered;
+	bool irq_enabled;
+	bool irq_wake_enabled;
+	bool chrdev_region;
+	bool cdev_added;
+	bool sysfs_created;
+	bool removed;
+};
+
+static struct class *et510_class;
+
+static void et510_data_release(struct kref *ref)
+{
+	struct et510_data *et510 = container_of(ref, struct et510_data, ref);
+
+	kfree(et510);
+}
+
+static int et510_check_hwid(void)
+{
+#if IS_ENABLED(CONFIG_CEI_HARDWARE_ID)
+	const char *fpname = get_cei_fp_id();
+
+	if (!fpname || !*fpname)
+		return -EPROBE_DEFER;
+	if (!strncmp(fpname, "fpc", 3))
+		return -ENODEV;
 #endif
-#endif
-
-/*
- * FPS interrupt table
- */
- 
-struct interrupt_desc fps_ints = {0 , 0, "BUT0" , 0};
-
-
-unsigned int bufsiz = 4096;
-
-int gpio_irq;
-int request_irq_done = 0;
-int t_mode = 255;
-
-#define EDGE_TRIGGER_FALLING    0x0
-#define EDGE_TRIGGER_RISING    0x1
-#define LEVEL_TRIGGER_LOW       0x2
-#define LEVEL_TRIGGER_HIGH      0x3
-
-
-struct ioctl_cmd {
-int int_mode;
-int detect_period;
-int detect_threshold;
-}; 
-
-
-static struct etspi_data *g_data;
-
-DECLARE_BITMAP(minors, N_SPI_MINORS);
-LIST_HEAD(device_list);
-static DEFINE_MUTEX(device_list_lock);
-
-/* ------------------------------ Interrupt -----------------------------*/
-/*
- * Interrupt description
- */
-
-#define FP_INT_DETECTION_PERIOD  10
-#define FP_DETECTION_THRESHOLD	10
-//struct interrupt_desc fps_ints;
-static DECLARE_WAIT_QUEUE_HEAD(interrupt_waitq);
-/*
- *	FUNCTION NAME.
- *		interrupt_timer_routine
- *
- *	FUNCTIONAL DESCRIPTION.
- *		basic interrupt timer inital routine
- *
- *	ENTRY PARAMETERS.
- *		gpio - gpio address
- *
- *	EXIT PARAMETERS.
- *		Function Return
- */
-
-static void interrupt_timer_routine(struct timer_list *t)
-{
-	struct interrupt_desc *bdata = from_timer(bdata, t, timer);
-
-	DEBUG_PRINT("FPS interrupt count = %d", bdata->int_count);
-	if (bdata->int_count >= bdata->detect_threshold) {
-		bdata->finger_on = 1;
-		DEBUG_PRINT("FPS triggered !!!!!!!\n");
-	} else {
-		DEBUG_PRINT("FPS not triggered !!!!!!!\n");
-	}
-
-	bdata->int_count = 0;
-	wake_up_interruptible(&interrupt_waitq);
+	return 0;
 }
 
-
-static irqreturn_t fp_eint_func(int irq, void *dev_id)
+static int et510_regulator_init(struct et510_data *et510)
 {
-	if (!fps_ints.int_count)
-		mod_timer(&fps_ints.timer,jiffies + msecs_to_jiffies(fps_ints.detect_period));
-	fps_ints.int_count++;
-	DEBUG_PRINT("[ETS] fp_eint_func, fps_ints.int_count=%d",fps_ints.int_count);
-	__pm_wakeup_event(et510_wake_lock, 1500);
-	return IRQ_HANDLED;
-}
+	int ret;
 
-static irqreturn_t fp_eint_func_ll(int irq , void *dev_id)
-{
-	DEBUG_PRINT("[ETS] fp_eint_func_ll\n");
-	fps_ints.finger_on = 1;
-	//fps_ints.int_count = 0;
-
-	//disable_irq_nosync(gpio_irq);
-	
-	wake_up_interruptible(&interrupt_waitq);
-	//fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
-	__pm_wakeup_event(et510_wake_lock, 1500);
-	return IRQ_RETVAL(IRQ_HANDLED);
-}
-
-/*
- *	FUNCTION NAME.
- *		fp_interrupt_edge
- *		fp_interrupt_level
- *
- *	FUNCTIONAL DESCRIPTION.
- *		finger print interrupt callback routine
- *		fp_interrupt_edge : for edge trigger
- *		fp_interrupt_level : for level trigger
- *
- */
-
-#if 0
-static irqreturn_t fp_interrupt_edge(int irq, void *dev_id)
-{
-	if (!fps_ints.int_count) {
-		mod_timer(&fps_ints.timer,
-			jiffies + msecs_to_jiffies(fps_ints.detect_period));
-	}
-
-	fps_ints.int_count++;
-	disable_irq_nosync(gpio_irq);
-	return IRQ_HANDLED;
-}
-#endif
-/*
-static irqreturn_t fp_interrupt_level(int irq, void *dev_id)
-{
-	fps_ints.finger_on = 1;
-	DEBUG_PRINT("[EGIS] fp_interrupt_level] interrupt call\n");
-	wake_up_interruptible(&interrupt_waitq);
-	disable_irq_nosync(gpio_irq);
-	return IRQ_HANDLED;
-}
-*/
-/*
- *	FUNCTION NAME.
- *		Interrupt_Init
- *
- *	FUNCTIONAL DESCRIPTION.
- *		button initial routine
- *
- *	ENTRY PARAMETERS.
- *		int_mode - determine trigger mode
- *			EDGE_TRIGGER_FALLING    0x0
- *			EDGE_TRIGGER_RAISING    0x1
- *			LEVEL_TRIGGER_LOW        0x2
- *			LEVEL_TRIGGER_HIGH       0x3
- *
- *	EXIT PARAMETERS.
- *		Function Return int
- */
-
-int Interrupt_Init(
-	struct etspi_data *etspi,
-	int int_mode,
-	int detect_period,
-	int detect_threshold)
-{
-
-	int err = 0;
-	int status = 0;
-
-	DEBUG_PRINT("FP %s mode = %d period = %d threshold = %d\n",
-				__func__,
-				int_mode,
-				detect_period,
-				detect_threshold);
-
-
-	
-
-	//if (fps_ints.drdy_irq_flag == DRDY_IRQ_DISABLE) 
-	{
-
-		//if((request_irq_done == 1) || (t_mode !=  int_mode))
-		//{
-		//	free_irq(gpio_irq, NULL);
-		//	request_irq_done = 0;
-		//}
-	
-		if ((request_irq_done == 0) || (gpio_irq < 0) || (t_mode !=  int_mode))
-		{
-			fps_ints.detect_period = detect_period;
-			fps_ints.detect_threshold = detect_threshold;
-			fps_ints.int_count = 0;
-			fps_ints.finger_on = 0;
-			
-			if (t_mode !=  int_mode)
-			{
-				DEBUG_PRINT("%s TRIGGER CHG\n", __func__);
-				if (gpio_irq != 0)
-				{
-					free_irq(gpio_irq, NULL);
-				}
-			}
-			else
-				DEBUG_PRINT("%s request_irq_done 0\n", __func__);
-			
-			gpio_irq = gpio_to_irq(etspi->irqPin);
-			if (gpio_irq < 0) {
-				DEBUG_PRINT("%s gpio_to_irq failed\n", __func__);
-				status = gpio_irq;
-				goto done;
-			}
-
-			DEBUG_PRINT("[Interrupt_Init] flag current: %d disable: %d enable: %d\n",
-			fps_ints.drdy_irq_flag, DRDY_IRQ_DISABLE, DRDY_IRQ_ENABLE);
-			
-			t_mode = int_mode;
-			if (int_mode == EDGE_TRIGGER_RISING){
-				DEBUG_PRINT("%s EDGE_TRIGGER_RISING\n", __func__);
-				err = request_irq(
-					gpio_irq, fp_eint_func,
-					IRQ_TYPE_EDGE_RISING,
-					"fp_detect-eint", etspi);
-					if (err){
-						pr_err("request_irq failed==========%s,%d\n", __func__,__LINE__);
-					}				
-			}
-			else if (int_mode == EDGE_TRIGGER_FALLING){
-				DEBUG_PRINT("%s EDGE_TRIGGER_FALLING\n", __func__);
-				err = request_irq(
-					gpio_irq, fp_eint_func,
-					IRQ_TYPE_EDGE_FALLING,
-					"fp_detect-eint", etspi);
-					if (err){
-						pr_err("request_irq failed==========%s,%d\n", __func__,__LINE__);
-					}	
-			}
-			else if (int_mode == LEVEL_TRIGGER_LOW) {
-				DEBUG_PRINT("%s LEVEL_TRIGGER_LOW\n", __func__);
-				err = request_irq(
-						gpio_irq, fp_eint_func_ll,
-						IRQ_TYPE_LEVEL_LOW,
-						"fp_detect-eint", etspi);
-						if (err){
-							pr_err("request_irq failed==========%s,%d\n", __func__,__LINE__);
-						}
-			}
-			else if (int_mode == LEVEL_TRIGGER_HIGH){
-				DEBUG_PRINT("%s LEVEL_TRIGGER_HIGH\n", __func__);
-				err = request_irq(
-						gpio_irq, fp_eint_func_ll,
-						IRQ_TYPE_LEVEL_HIGH,
-						"fp_detect-eint", etspi);
-						if (err){
-							pr_err("request_irq failed==========%s,%d\n", __func__,__LINE__);
-						}
-			}
-	
-			DEBUG_PRINT("[Interrupt_Init]:gpio_to_irq return: %d\n", gpio_irq);
-			DEBUG_PRINT("[Interrupt_Init]:request_irq return: %d\n", err);
-			disable_irq_nosync(gpio_irq);
-			
-			request_irq_done = 1;
+	et510->vcc = devm_regulator_get_optional(et510->dev, "vdd_ana");
+	if (IS_ERR(et510->vcc)) {
+		ret = PTR_ERR(et510->vcc);
+		if (ret == -ENODEV) {
+			et510->vcc = NULL;
+			return 0;
 		}
-		
-		
-		//if ((fps_ints.drdy_irq_flag == DRDY_IRQ_DISABLE) || (fps_ints.finger_on == 0)) {
-			fps_ints.drdy_irq_flag = DRDY_IRQ_ENABLE;
-			//disable_irq_nosync(gpio_irq);
-			enable_irq_wake(gpio_irq);
-			enable_irq(gpio_irq);
-		//}
+		return ret;
 	}
-done:
+
+	if (regulator_count_voltages(et510->vcc) > 0) {
+		ret = regulator_set_voltage(et510->vcc, ET510_VOLTAGE_UV,
+					    ET510_VOLTAGE_UV);
+		if (ret)
+			return ret;
+	}
+
+	ret = regulator_set_load(et510->vcc, ET510_LOAD_UA);
+	if (ret < 0)
+		dev_warn(et510->dev, "unable to set regulator load: %d\n", ret);
+
 	return 0;
 }
 
-/*
- *	FUNCTION NAME.
- *		Interrupt_Free
- *
- *	FUNCTIONAL DESCRIPTION.
- *		free all interrupt resource
- *
- *	EXIT PARAMETERS.
- *		Function Return int
- */
-
-int Interrupt_Free(struct etspi_data *etspi)
+static int et510_set_power_locked(struct et510_data *et510, bool enable)
 {
-	DEBUG_PRINT("%s\n", __func__);
-	fps_ints.finger_on = 0;
-	
-	if (fps_ints.drdy_irq_flag == DRDY_IRQ_ENABLE) {
-		DEBUG_PRINT("%s (DISABLE IRQ)\n", __func__);
-//[TBD]		disable_irq_nosync(gpio_irq);
-		disable_irq(gpio_irq);
-		del_timer_sync(&fps_ints.timer);
-		fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
+	int ret;
+
+	if (enable == et510->powered)
+		return 0;
+
+	if (enable) {
+		if (et510->vcc) {
+			ret = regulator_enable(et510->vcc);
+			if (ret)
+				return ret;
+		}
+
+		et510->powered = true;
+		gpiod_set_value_cansleep(et510->reset_gpio, 1);
+		usleep_range(100, 1000);
+		return 0;
 	}
+
+	gpiod_set_value_cansleep(et510->reset_gpio, 0);
+	if (et510->vcc) {
+		ret = regulator_disable(et510->vcc);
+		if (ret) {
+			gpiod_set_value_cansleep(et510->reset_gpio, 1);
+			return ret;
+		}
+	}
+
+	et510->powered = false;
 	return 0;
 }
 
-
-
-
-/*
- *	FUNCTION NAME.
- *		fps_interrupt_re d
- *
- *	FUNCTIONAL DESCRIPTION.
- *		FPS interrupt read status
- *
- *	ENTRY PARAMETERS.
- *		wait poll table structure
- *
- *	EXIT PARAMETERS.
- *		Function Return int
- */
-
-unsigned int fps_interrupt_poll(
-struct file *file,
-struct poll_table_struct *wait)
+static int et510_set_power(struct et510_data *et510, bool enable)
 {
+	int ret;
+
+	mutex_lock(&et510->lock);
+	ret = et510->removed ? -ENODEV :
+		et510_set_power_locked(et510, enable);
+	mutex_unlock(&et510->lock);
+	return ret;
+}
+
+static int et510_hw_reset_locked(struct et510_data *et510)
+{
+	if (!et510->powered)
+		return -EIO;
+
+	gpiod_set_value_cansleep(et510->reset_gpio, 0);
+	msleep(30);
+	gpiod_set_value_cansleep(et510->reset_gpio, 1);
+	msleep(20);
+	return 0;
+}
+
+static int et510_hw_reset(struct et510_data *et510)
+{
+	int ret;
+
+	mutex_lock(&et510->lock);
+	ret = et510->removed ? -ENODEV : et510_hw_reset_locked(et510);
+	mutex_unlock(&et510->lock);
+	return ret;
+}
+
+static unsigned int et510_irq_type(int mode)
+{
+	switch (mode) {
+	case EDGE_TRIGGER_FALLING:
+		return IRQ_TYPE_EDGE_FALLING;
+	case EDGE_TRIGGER_RISING:
+		return IRQ_TYPE_EDGE_RISING;
+	case LEVEL_TRIGGER_LOW:
+		return IRQ_TYPE_LEVEL_LOW;
+	case LEVEL_TRIGGER_HIGH:
+		return IRQ_TYPE_LEVEL_HIGH;
+	default:
+		return IRQ_TYPE_NONE;
+	}
+}
+
+static bool et510_edge_mode(int mode)
+{
+	return mode == EDGE_TRIGGER_FALLING || mode == EDGE_TRIGGER_RISING;
+}
+
+static void et510_timer_fn(struct timer_list *timer)
+{
+	struct et510_data *et510 = from_timer(et510, timer, detect_timer);
+	int count = atomic_xchg(&et510->edge_count, 0);
+
+	if (count >= READ_ONCE(et510->detect_threshold))
+		atomic_set(&et510->finger_on, 1);
+
+	wake_up_interruptible(&et510->waitq);
+}
+
+static irqreturn_t et510_irq_handler(int irq, void *data)
+{
+	struct et510_data *et510 = data;
+	int mode = READ_ONCE(et510->irq_mode);
+
+	if (et510_edge_mode(mode)) {
+		if (atomic_inc_return(&et510->edge_count) == 1)
+			mod_timer(&et510->detect_timer,
+				  jiffies + msecs_to_jiffies(
+					  READ_ONCE(et510->detect_period)));
+	} else {
+		atomic_set(&et510->finger_on, 1);
+		wake_up_interruptible(&et510->waitq);
+	}
+
+	pm_wakeup_event(et510->dev, ET510_WAKE_HOLD_MS);
+	return IRQ_HANDLED;
+}
+
+static void et510_irq_disable_locked(struct et510_data *et510)
+{
+	if (et510->irq_enabled) {
+		disable_irq(et510->irq);
+		et510->irq_enabled = false;
+	}
+
+	if (et510->irq_wake_enabled) {
+		disable_irq_wake(et510->irq);
+		et510->irq_wake_enabled = false;
+	}
+
+	del_timer_sync(&et510->detect_timer);
+	atomic_set(&et510->edge_count, 0);
+	atomic_set(&et510->finger_on, 0);
+}
+
+static int et510_irq_configure(struct et510_data *et510,
+			       const struct et510_ioctl_trigger *cfg)
+{
+	unsigned int type = et510_irq_type(cfg->int_mode);
+	int ret;
+
+	if (type == IRQ_TYPE_NONE)
+		return -EINVAL;
+	if (et510_edge_mode(cfg->int_mode) &&
+	    (cfg->detect_period <= 0 || cfg->detect_threshold <= 0))
+		return -EINVAL;
+
+	mutex_lock(&et510->lock);
+	if (et510->removed) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	et510_irq_disable_locked(et510);
+	ret = irq_set_irq_type(et510->irq, type);
+	if (ret)
+		goto out;
+
+	WRITE_ONCE(et510->irq_mode, cfg->int_mode);
+	WRITE_ONCE(et510->detect_period, cfg->detect_period);
+	WRITE_ONCE(et510->detect_threshold, cfg->detect_threshold);
+	atomic_set(&et510->abort_pending, 0);
+
+	if (device_may_wakeup(et510->dev)) {
+		ret = enable_irq_wake(et510->irq);
+		if (!ret)
+			et510->irq_wake_enabled = true;
+		else
+			dev_warn(et510->dev, "unable to enable IRQ wake: %d\n", ret);
+	}
+
+	enable_irq(et510->irq);
+	et510->irq_enabled = true;
+	ret = 0;
+out:
+	mutex_unlock(&et510->lock);
+	return ret;
+}
+
+static int et510_irq_close(struct et510_data *et510)
+{
+	mutex_lock(&et510->lock);
+	if (!et510->removed)
+		et510_irq_disable_locked(et510);
+	mutex_unlock(&et510->lock);
+	return 0;
+}
+
+static void et510_irq_abort(struct et510_data *et510)
+{
+	atomic_set(&et510->finger_on, 0);
+	atomic_set(&et510->edge_count, 0);
+	atomic_set(&et510->abort_pending, 1);
+	wake_up_interruptible(&et510->waitq);
+}
+
+static unsigned int et510_poll(struct file *file, poll_table *wait)
+{
+	struct et510_data *et510 = file->private_data;
 	unsigned int mask = 0;
 
-	DEBUG_PRINT("%s\n", __func__);
-	fps_ints.int_count = 0;
-	poll_wait(file, &interrupt_waitq, wait);
-	if (fps_ints.finger_on) {
+	poll_wait(file, &et510->waitq, wait);
+	if (READ_ONCE(et510->removed))
+		return POLLERR | POLLHUP;
+	if (atomic_read(&et510->finger_on))
 		mask |= POLLIN | POLLRDNORM;
-		//fps_ints.finger_on = 0;
-	}
+	if (atomic_read(&et510->abort_pending))
+		mask |= POLLERR;
 	return mask;
 }
 
-void fps_interrupt_abort(void)
+/* Secure-side implementation: preserve the legacy zero-length read/write ABI. */
+static ssize_t et510_read(struct file *file, char __user *buf, size_t count,
+			  loff_t *ppos)
 {
-	fps_ints.finger_on = 0;
-	//free_irq(gpio_irq, NULL);
-	//del_timer_sync(&fps_ints.timer);
-	//request_irq_done = 0;
-	//t_mode = 255;
-	wake_up_interruptible(&interrupt_waitq);
-}
-
-static ssize_t device_prepare_set(struct device *dev,
-	struct device_attribute *attr, const char *buf, size_t count)
-{
-	int rc = 0;
-	struct regulator *vcc_ana;
-
-	pr_err("et512 device_prepare_set start\n");
-	if (!strncmp(buf, "disable", strlen("disable"))) {
-		vcc_ana = regulator_get(dev, "et512_vcc");
-		if (vcc_ana) {
-			if (regulator_is_enabled(vcc_ana)) {
-				regulator_disable(vcc_ana);
-			}
-			regulator_put(vcc_ana);
-		}
-	}
-	else {
-		pr_err("et512 device_prepare_return error : %d\n", -EINVAL);
-		return -EINVAL;
-	}
-	return rc ? rc : count;
-}
-static DEVICE_ATTR(device_prepare, S_IWUSR, NULL, device_prepare_set);
-
-/*-------------------------------------------------------------------------*/
-
-static void etspi_reset(struct etspi_data *etspi)
-{
-	DEBUG_PRINT("%s\n", __func__);
-	gpio_set_value(etspi->rstPin, 0);
-	msleep(30);
-	gpio_set_value(etspi->rstPin, 1);
-	msleep(20);
-}
-
-static ssize_t etspi_read(struct file *filp,
-	char __user *buf,
-	size_t count,
-	loff_t *f_pos)
-{
-	/*Implement by vendor if needed*/
 	return 0;
 }
 
-static ssize_t etspi_write(struct file *filp,
-	const char __user *buf,
-	size_t count,
-	loff_t *f_pos)
+static ssize_t et510_write(struct file *file, const char __user *buf,
+			   size_t count, loff_t *ppos)
 {
-	/*Implement by vendor if needed*/
 	return 0;
 }
 
-static long etspi_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long et510_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct et510_data *et510 = file->private_data;
+	struct et510_ioctl_trigger cfg;
 
-	int retval = 0;
-	struct etspi_data *etspi;
-	struct ioctl_cmd data;
-
-	memset(&data, 0, sizeof(data));
-
-	DEBUG_PRINT("%s\n", __func__);
-
-	etspi = filp->private_data;
+	if (!et510 || READ_ONCE(et510->removed))
+		return -ENODEV;
 
 	switch (cmd) {
 	case INT_TRIGGER_INIT:
-//fingerprint et512 porting S
-/*		if (!capable(CAP_SYS_ADMIN)) {
-			retval = -EPERM;
-		goto done;
-		}
-		if (!access_ok(VERIFY_READ, (void __user *)arg,
-				_IOC_SIZE(cmd))) {
-			retval = -EFAULT;
-		goto done;
-		}
-*/
-//fingerprint et512 porting E
-		if (copy_from_user(&data, (int __user *)arg, sizeof(data))) {
-			retval = -EFAULT;
-		goto done;
-		}
-
-		//DEBUG_PRINT("fp_ioctl IOCTL_cmd.int_mode %u,
-		//		IOCTL_cmd.detect_period %u,
-		//		IOCTL_cmd.detect_period %u (%s)\n",
-		//		data.int_mode,
-		//		data.detect_period,
-		//		data.detect_threshold, __func__);
-
-		DEBUG_PRINT("fp_ioctl >>> fp Trigger function init\n");
-		retval = Interrupt_Init(etspi, data.int_mode,
-						data.detect_period,
-						data.detect_threshold);
-		DEBUG_PRINT("fp_ioctl trigger init = %x\n", retval);
-
-	break;
-
+		if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
+			return -EFAULT;
+		return et510_irq_configure(et510, &cfg);
 	case FP_SENSOR_RESET:
-			DEBUG_PRINT("fp_ioctl ioc->opcode == FP_SENSOR_RESET --");
-			etspi_reset(etspi);
-		goto done;
+		return et510_hw_reset(et510);
 	case INT_TRIGGER_CLOSE:
-			DEBUG_PRINT("fp_ioctl <<< fp Trigger function close\n");
-			retval = Interrupt_Free(etspi);
-			DEBUG_PRINT("fp_ioctl trigger close = %x\n", retval);
-		goto done;
+		return et510_irq_close(et510);
 	case INT_TRIGGER_ABORT:
-			DEBUG_PRINT("fp_ioctl <<< fp Trigger function close\n");
-			fps_interrupt_abort();
-		goto done;
+		et510_irq_abort(et510);
+		return 0;
 	default:
-	retval = -ENOTTY;
-	break;
+		return -ENOTTY;
 	}
-done:
-	return (retval);
 }
 
 #ifdef CONFIG_COMPAT
-static long etspi_compat_ioctl(struct file *filp,
-	unsigned int cmd,
-	unsigned long arg)
+static long et510_compat_ioctl(struct file *file, unsigned int cmd,
+			       unsigned long arg)
 {
-	return etspi_ioctl(filp, cmd, (unsigned long)compat_ptr(arg));
+	return et510_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
 }
 #else
-#define etspi_compat_ioctl NULL
-#endif /* CONFIG_COMPAT */
+#define et510_compat_ioctl NULL
+#endif
 
-static int etspi_open(struct inode *inode, struct file *filp)
+static int et510_open(struct inode *inode, struct file *file)
 {
-	struct etspi_data *etspi;
-	int			status = -ENXIO;
+	struct et510_data *et510 = container_of(inode->i_cdev,
+						struct et510_data, cdev);
+	int ret;
 
-	DEBUG_PRINT("%s\n", __func__);
+	if (!kref_get_unless_zero(&et510->ref))
+		return -ENODEV;
 
-	mutex_lock(&device_list_lock);
-
-	list_for_each_entry(etspi, &device_list, device_entry)
-	{
-		if (etspi->devt == inode->i_rdev) {
-			status = 0;
-			break;
-		}
+	mutex_lock(&et510->lock);
+	if (et510->removed) {
+		mutex_unlock(&et510->lock);
+		kref_put(&et510->ref, et510_data_release);
+		return -ENODEV;
 	}
-	if (status == 0) {
-		if (etspi->buffer == NULL) {
-			etspi->buffer = kmalloc(bufsiz, GFP_KERNEL);
-			if (etspi->buffer == NULL) {
-//				dev_dbg(&etspi->spi->dev, "open/ENOMEM\n");
-				status = -ENOMEM;
-			}
-		}
-		if (status == 0) {
-			etspi->users++;
-			filp->private_data = etspi;
-			nonseekable_open(inode, filp);
-		}
-	} else {
-		pr_debug("%s nothing for minor %d\n"
-			, __func__, iminor(inode));
+	file->private_data = et510;
+	mutex_unlock(&et510->lock);
+
+	ret = nonseekable_open(inode, file);
+	if (ret) {
+		file->private_data = NULL;
+		kref_put(&et510->ref, et510_data_release);
 	}
-	mutex_unlock(&device_list_lock);
-	return status;
+	return ret;
 }
 
-static int etspi_release(struct inode *inode, struct file *filp)
+static int et510_release(struct inode *inode, struct file *file)
 {
-	struct etspi_data *etspi;
+	struct et510_data *et510 = file->private_data;
 
-	DEBUG_PRINT("%s\n", __func__);
-
-	mutex_lock(&device_list_lock);
-	etspi = filp->private_data;
-	filp->private_data = NULL;
-
-	/* last close? */
-	etspi->users--;
-	if (etspi->users == 0) {
-		int	dofree;
-
-		//free_irq(gpio_irq, NULL);
-		//del_timer_sync(&fps_ints.timer);
-		//request_irq_done = 0;
-		//t_mode = 255;
-
-		kfree(etspi->buffer);
-		etspi->buffer = NULL;
-
-		/* ... after we unbound from the underlying device? */
-		spin_lock_irq(&etspi->spi_lock);
-		dofree = (etspi->spi == NULL);
-		spin_unlock_irq(&etspi->spi_lock);
-
-		if (dofree)
-			kfree(etspi);
-
-		
-	}
-	mutex_unlock(&device_list_lock);
+	file->private_data = NULL;
+	if (et510)
+		kref_put(&et510->ref, et510_data_release);
 	return 0;
-
 }
 
-
-
-int etspi_platformInit(struct etspi_data *etspi)
-{
-	int status = 0;
-	DEBUG_PRINT("%s\n", __func__);
-
-	if (etspi != NULL) {
-
-		/* Initial Reset Pin*/
-		status = gpio_request(etspi->rstPin, "reset-gpio");
-		if (status < 0) {
-			pr_err("%s gpio_requset etspi_Reset failed\n",
-				__func__);
-			goto etspi_platformInit_rst_failed;
-		}
-		gpio_direction_output(etspi->rstPin, 1);
-		if (status < 0) {
-			pr_err("%s gpio_direction_output Reset failed\n",
-					__func__);
-			status = -EBUSY;
-			goto etspi_platformInit_rst_failed;
-		}
-
-		/* initial V18 power pin 
-		status = gpio_request(etspi->vdd_18v_Pin, "gpio_1V8_EN");
-		if (status < 0) {
-			pr_err("%s gpio_requset etspi_Reset failed\n",
-				__func__);
-			goto etspi_platformInit_rst_failed;
-		}
-
-		gpio_direction_output(etspi->vdd_18v_Pin, 1);
-		if (status < 0) {
-			pr_err("%s gpio_direction_output Reset failed\n",
-					__func__);
-			status = -EBUSY;
-			goto etspi_platformInit_rst_failed;
-		}
-		*/
-		
-		/* initial V33 power pin */
-/*
-		status = gpio_request(etspi->vcc_33v_Pin, "etspi_v33pw");
-		if (status < 0) {
-			pr_err("%s gpio_requset etspi_Reset failed\n",
-				__func__);
-			goto etspi_platformInit_rst_failed;
-		}
-		gpio_direction_output(etspi->vcc_33v_Pin, 1);
-		if (status < 0) {
-			pr_err("%s gpio_direction_output Reset failed\n",
-					__func__);
-			status = -EBUSY;
-			goto etspi_platformInit_rst_failed;
-		}
-*/
-		/* Initial IRQ Pin*/
-		status = gpio_request(etspi->irqPin, "irq-gpio");
-		if (status < 0) {
-			pr_err("%s gpio_request etspi_irq failed\n",
-				__func__);
-			goto etspi_platformInit_irq_failed;
-		}
-		status = gpio_direction_input(etspi->irqPin);
-		if (status < 0) {
-			pr_err("%s gpio_direction_input IRQ failed\n",
-				__func__);
-			goto etspi_platformInit_gpio_init_failed;
-		}
-
-	}
-	DEBUG_PRINT("%s successful status=%d\n", __func__, status);
-	return status;
-
-etspi_platformInit_gpio_init_failed:
-	gpio_free(etspi->irqPin);
-//	gpio_free(etspi->vdd_18v_Pin);
-//	gpio_free(etspi->vcc_33v_Pin);
-etspi_platformInit_irq_failed:
-	gpio_free(etspi->rstPin);
-etspi_platformInit_rst_failed:
-
-	pr_err("%s is failed\n", __func__);
-	return status;
-}
-
-static int etspi_parse_dt(struct device *dev,
-	struct etspi_data *data)
-{
-	struct device_node *np = dev->of_node;
-	//enum of_gpio_flags flags;
-	int errorno = 0;
-	int gpio;
-
-	gpio = of_get_named_gpio(np, "egis,reset-gpio", 0);
-	if (gpio < 0) {
-		errorno = gpio;
-		goto dt_exit;
-	} else {
-		data->rstPin = gpio;
-		DEBUG_PRINT("%s: sleepPin=%d\n",
-			__func__, data->rstPin);
-	}
-	
-	gpio = of_get_named_gpio(np, "egis,irq-gpio", 0);
-	if (gpio < 0) {
-		errorno = gpio;
-		goto dt_exit;
-	} else {
-		data->irqPin = gpio;
-		DEBUG_PRINT("%s: drdyPin=%d\n",
-			__func__, data->irqPin);
-	}
-/*
-	gpio = of_get_named_gpio(np, "egis,gpio_1V8_EN", 0);
-	if (gpio < 0) {
-		errorno = gpio;
-		goto dt_exit;
-	} else {
-		data->vdd_18v_Pin = gpio;
-		DEBUG_PRINT("%s: v18 power pin=%d\n",
-			__func__, data->vdd_18v_Pin);
-	}
-
-	gpio = of_get_named_gpio(np, "egis,v33_pw", 0);
-	if (gpio < 0) {
-		errorno = gpio;
-		goto dt_exit;
-	} else {
-		data->vcc_33v_Pin = gpio;
-		DEBUG_PRINT("%s: v33 power pin=%d\n",
-			__func__, data->vcc_33v_Pin);
-	}
-*/
-	DEBUG_PRINT("%s is successful\n", __func__);
-	return errorno;
-dt_exit:
-	pr_err("%s is failed\n", __func__);
-	return errorno;
-}
-
-static const struct file_operations etspi_fops = {
+static const struct file_operations et510_fops = {
 	.owner = THIS_MODULE,
-	.write = etspi_write,
-	.read = etspi_read,
-	.unlocked_ioctl = etspi_ioctl,
-	.compat_ioctl = etspi_compat_ioctl,
-	.open = etspi_open,
-	.release = etspi_release,
+	.read = et510_read,
+	.write = et510_write,
+	.unlocked_ioctl = et510_ioctl,
+	.compat_ioctl = et510_compat_ioctl,
+	.open = et510_open,
+	.release = et510_release,
+	.poll = et510_poll,
 	.llseek = no_llseek,
-	.poll = fps_interrupt_poll
 };
 
-/*-------------------------------------------------------------------------*/
-
-static struct class *etspi_class;
-
-/*-------------------------------------------------------------------------*/
-/*
-static int etspi_remove(struct spi_device *spi)
+static ssize_t device_prepare_store(struct device *dev,
+				    struct device_attribute *attr,
+				    const char *buf, size_t count)
 {
-	struct etspi_data *etspi = spi_get_drvdata(spi);
-	DEBUG_PRINT("%s", __func__);
+	struct et510_data *et510 = dev_get_drvdata(dev);
+	int ret;
 
-	DEBUG_PRINT("%s\n", __func__);
+	if (sysfs_streq(buf, "enable"))
+		ret = et510_set_power(et510, true);
+	else if (sysfs_streq(buf, "disable"))
+		ret = et510_set_power(et510, false);
+	else
+		return -EINVAL;
 
-	// make sure ops on existing fds can abort cleanly 
-	spin_lock_irq(&etspi->spi_lock);
-	etspi->spi = NULL;
-	spi_set_drvdata(spi, NULL);
-	spin_unlock_irq(&etspi->spi_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(device_prepare);
 
-	// prevent new opens 
-	mutex_lock(&device_list_lock);
-	list_del(&etspi->device_entry);
-	device_destroy(etspi_class, etspi->devt);
-	clear_bit(MINOR(etspi->devt), minors);
-	if (etspi->users == 0)
-		kfree(etspi);
-	mutex_unlock(&device_list_lock);
+static int et510_init_resources(struct et510_data *et510)
+{
+	int ret;
+
+	et510->reset_gpio = devm_gpiod_get(et510->dev, "reset",
+					    GPIOD_OUT_HIGH);
+	if (IS_ERR(et510->reset_gpio))
+		return PTR_ERR(et510->reset_gpio);
+
+	et510->irq_gpio = devm_gpiod_get(et510->dev, "irq", GPIOD_IN);
+	if (IS_ERR(et510->irq_gpio))
+		return PTR_ERR(et510->irq_gpio);
+
+	et510->irq = gpiod_to_irq(et510->irq_gpio);
+	if (et510->irq < 0)
+		return et510->irq;
+
+	ret = et510_regulator_init(et510);
+	if (ret)
+		return ret;
 
 	return 0;
 }
-*/
-static int etspi_probe(struct platform_device *pdev);
-static int etspi_remove(struct platform_device *pdev);
 
-static struct of_device_id etspi_match_table[] = {
-	{ .compatible = "etspi,et510",},
-	{},
-};
-MODULE_DEVICE_TABLE(of, etspi_match_table);
-
-static struct platform_driver etspi_driver = {
-	.driver = {
-		.name		= "et510",
-		.owner		= THIS_MODULE,
-		.of_match_table = etspi_match_table,
-	},
-    .probe =    etspi_probe,
-    .remove =   etspi_remove,
-};
-module_platform_driver(etspi_driver);
-
-
-
-static int etspi_remove(struct platform_device *pdev)
+static void et510_chrdev_cleanup(struct et510_data *et510)
 {
-    DEBUG_PRINT("%s(#%d)\n", __func__, __LINE__);
-	free_irq(gpio_irq, NULL);
-	del_timer_sync(&fps_ints.timer);
-	request_irq_done = 0;
-	t_mode = 255;
-	wakeup_source_unregister(et510_wake_lock);
-    return 0;
+	if (et510->char_dev) {
+		device_destroy(et510_class, et510->devt);
+		et510->char_dev = NULL;
+	}
+	if (et510->cdev_added) {
+		cdev_del(&et510->cdev);
+		et510->cdev_added = false;
+	}
+	if (et510->chrdev_region) {
+		unregister_chrdev_region(et510->devt, 1);
+		et510->chrdev_region = false;
+	}
 }
 
-static int reg_set_load_check(struct regulator *reg, int load_uA)
+static int et510_chrdev_init(struct et510_data *et510)
 {
-    return (regulator_count_voltages(reg) > 0) ?
-        regulator_set_load(reg, load_uA) : 0;
+	int ret;
+
+	et510->devt = MKDEV(ET510_MAJOR, 0);
+	ret = register_chrdev_region(et510->devt, 1, ET510_DRV_NAME);
+	if (ret)
+		return ret;
+	et510->chrdev_region = true;
+
+	cdev_init(&et510->cdev, &et510_fops);
+	et510->cdev.owner = THIS_MODULE;
+	ret = cdev_add(&et510->cdev, et510->devt, 1);
+	if (ret)
+		goto err;
+	et510->cdev_added = true;
+
+	et510->char_dev = device_create(et510_class, et510->dev, et510->devt,
+					et510, ET510_DEV_NAME);
+	if (IS_ERR(et510->char_dev)) {
+		ret = PTR_ERR(et510->char_dev);
+		et510->char_dev = NULL;
+		goto err;
+	}
+	return 0;
+err:
+	et510_chrdev_cleanup(et510);
+	return ret;
 }
 
-//static int etspi_probe(struct spi_device *spi)
-static int etspi_probe(struct platform_device *pdev)
+static int et510_probe(struct platform_device *pdev)
 {
-	struct device *dev = &pdev->dev;
-	struct device_node *np = dev->of_node;
-	struct etspi_data *etspi;
-	int status = 0;
-	int error = 0;
-	unsigned long minor;
-	struct regulator *vcc_ana;
-	//int retval;
+	struct et510_data *et510;
+	bool wakeup;
+	int ret;
 
-#if defined(CONFIG_MACH_SONY_DISCOVERY) || defined(CONFIG_MACH_SONY_DISCOVERY_DSDS) || defined(CONFIG_MACH_SONY_PIONEER) || defined(CONFIG_MACH_SONY_PIONEER_DSDS) || defined(CONFIG_MACH_SONY_VOYAGER) || defined(CONFIG_MACH_SONY_VOYAGER_DSDS)
-	char *fpname = get_cei_fp_id();
+	ret = et510_check_hwid();
+	if (ret)
+		return ret;
 
-	if (!strncmp(fpname, "fpc1035", strlen(fpname))) {
-		printk("fingerprint module is not et512\n");
-		return -1;
-	}
-#endif
-
-	DEBUG_PRINT("%s initial\n", __func__);
-
-	BUILD_BUG_ON(N_SPI_MINORS > 256);
-	status = register_chrdev(ET510_MAJOR, "et510", &etspi_fops);
-	if (status < 0) {
-			pr_err("%s register_chrdev error.\n", __func__);
-			return status;
-	}
-
-	etspi_class = class_create(THIS_MODULE, "et510");
-	if (IS_ERR(etspi_class)) {
-		pr_err("%s class_create error.\n", __func__);
-		unregister_chrdev(ET510_MAJOR, etspi_driver.driver.name);
-		return PTR_ERR(etspi_class);
-	}
-
-	/* Allocate driver data */
-	etspi = kzalloc(sizeof(*etspi), GFP_KERNEL);
-	if (etspi== NULL) {
-		pr_err("%s - Failed to kzalloc\n", __func__);
+	et510 = kzalloc(sizeof(*et510), GFP_KERNEL);
+	if (!et510)
 		return -ENOMEM;
-	}
 
-	/* device tree call */
-	if (pdev->dev.of_node) {
-		status = etspi_parse_dt(&pdev->dev, etspi);
-		if (status) {
-			pr_err("%s - Failed to parse DT\n", __func__);
-			goto etspi_probe_parse_dt_failed;
-		}
-		if (of_find_property(np, "et512_vcc-supply", NULL)) {
-			vcc_ana = regulator_get(&pdev->dev, "et512_vcc");
-			if (IS_ERR(vcc_ana)) {
-				error = PTR_ERR(vcc_ana);
-				pr_err("%s: regulator get failed vcc_ana rc=%d\n",
-					__func__, error);
-				return error;
-			}
-#if 1
-			if (regulator_count_voltages(vcc_ana) > 0) {
-				error = regulator_set_voltage(vcc_ana,
-					3300000, 3300000);
-				if (error) {
-					pr_err("%s: regulator set vtg failed vcc_ana rc=%d\n",
-						__func__, error);
-					regulator_put(vcc_ana);
-					return error;
-				}
-			}
+	kref_init(&et510->ref);
+	mutex_init(&et510->lock);
+	init_waitqueue_head(&et510->waitq);
+	timer_setup(&et510->detect_timer, et510_timer_fn, 0);
+	atomic_set(&et510->edge_count, 0);
+	atomic_set(&et510->finger_on, 0);
+	atomic_set(&et510->abort_pending, 0);
+	et510->dev = &pdev->dev;
+	et510->irq_mode = EDGE_TRIGGER_RISING;
+	platform_set_drvdata(pdev, et510);
 
-			error = regulator_enable(vcc_ana);
-			if (error) {
-				pr_err("%s: Regulator vcc_ana enable failed rc=%d\n",
-						__func__, error);
-				reg_set_load_check(vcc_ana, 0);
-				return error;
-			}
-#endif
-		}
-	}
+	ret = et510_init_resources(et510);
+	if (ret)
+		goto err_put;
 
-	/* Initialize the driver data */
-	etspi->spi = pdev;
-	g_data = etspi;
+	ret = et510_set_power(et510, true);
+	if (ret)
+		goto err_put;
 
-	spin_lock_init(&etspi->spi_lock);
-	mutex_init(&etspi->buf_lock);
-	mutex_init(&device_list_lock);
+	ret = irq_set_irq_type(et510->irq, IRQ_TYPE_EDGE_RISING);
+	if (ret)
+		goto err_power;
 
-	INIT_LIST_HEAD(&etspi->device_entry);
+	ret = devm_request_irq(&pdev->dev, et510->irq, et510_irq_handler,
+			       0, ET510_DRV_NAME, et510);
+	if (ret)
+		goto err_power;
+	disable_irq(et510->irq);
 
-	/* platform init */
-	status = etspi_platformInit(etspi);
-	if (status != 0) {
-		pr_err("%s platforminit failed\n", __func__);
-		goto etspi_probe_platformInit_failed;
-	}
+	wakeup = of_property_read_bool(pdev->dev.of_node, "wakeup-source");
+	ret = device_init_wakeup(&pdev->dev, wakeup);
+	if (ret)
+		goto err_power;
 
-	fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
+	ret = et510_hw_reset(et510);
+	if (ret)
+		goto err_wakeup;
 
-#ifdef ETSPI_NORMAL_MODE
-//	spi->bits_per_word = 8;
-//	spi->max_speed_hz = SLOW_BAUD_RATE;
-//	spi->mode = SPI_MODE_0;
-//	spi->chip_select = 0;
-//	status = spi_setup(spi);
-//	if (status != 0) {
-//		pr_err("%s spi_setup() is failed. status : %d\n",
-//			__func__, status);
-//		return status;
-//	}
-#endif
+	ret = device_create_file(&pdev->dev, &dev_attr_device_prepare);
+	if (ret)
+		goto err_wakeup;
+	et510->sysfs_created = true;
 
-	/*
-	 * If we can allocate a minor number, hook up this device.
-	 * Reusing minors is fine so long as udev or mdev is working.
-	 */
-	mutex_lock(&device_list_lock);
-	minor = find_first_zero_bit(minors, N_SPI_MINORS);
-	if (minor < N_SPI_MINORS) {
-		struct device *fdev;
-		etspi->devt = MKDEV(ET510_MAJOR, minor);
-		fdev = device_create(etspi_class, &pdev->dev, etspi->devt,
-					etspi, "esfp0");
-		status = IS_ERR(fdev) ? PTR_ERR(fdev) : 0;
-	} else {
-		dev_dbg(&pdev->dev, "no minor number available!\n");
-		status = -ENODEV;
-	}
-	if (status == 0) {
-		set_bit(minor, minors);
-		list_add(&etspi->device_entry, &device_list);
-	}
+	ret = et510_chrdev_init(et510);
+	if (ret)
+		goto err_sysfs;
 
-	mutex_unlock(&device_list_lock);
+	dev_info(&pdev->dev, "ET fingerprint ready: /dev/%s irq=%d\n",
+		 ET510_DEV_NAME, et510->irq);
+	return 0;
 
-	if (status == 0){
-//		spi_set_drvdata(pdev, etspi);
-		dev_set_drvdata(dev, etspi);
-	}
-	else {
-		goto etspi_probe_failed;
-	}
-	etspi_reset(etspi);
-
-	fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
-
-	/* the timer is for ET310 */
-	timer_setup(&fps_ints.timer, interrupt_timer_routine, 0);
-	add_timer(&fps_ints.timer);
-
-	et510_wake_lock = wakeup_source_register(NULL, "et510_wake_lock");
-
-	DEBUG_PRINT("  add_timer ---- \n");
-	DEBUG_PRINT("%s : initialize success %d\n",
-		__func__, status);	
-
-	/* for test interrupt case */
-//	DEBUG_PRINT("fp_ioctl >>> fp Trigger function init\n");
-//	retval = Interrupt_Init(etspi, 0,
-//					0,
-//					0);
-//	DEBUG_PRINT("fp_ioctl trigger init = %x\n", retval);
-
-	status = device_create_file(&pdev->dev, &dev_attr_device_prepare);
-	if (status < 0) {
-		pr_err("%s: et512 failed on create attr device prepare ret:%d\n", __func__, status);
-		goto err_register_attr_device_prepare;
-	}
-
-	request_irq_done = 0;
-	
-	return status;
-
-
-err_register_attr_device_prepare:
+err_sysfs:
 	device_remove_file(&pdev->dev, &dev_attr_device_prepare);
-etspi_probe_failed:
-	device_destroy(etspi_class, etspi->devt);
-	class_destroy(etspi_class);
-
-etspi_probe_platformInit_failed:
-etspi_probe_parse_dt_failed:
-	kfree(etspi);
-	pr_err("%s is failed\n", __func__);
-	return status;
+	et510->sysfs_created = false;
+err_wakeup:
+	device_init_wakeup(&pdev->dev, false);
+err_power:
+	et510_set_power(et510, false);
+err_put:
+	platform_set_drvdata(pdev, NULL);
+	kref_put(&et510->ref, et510_data_release);
+	return ret;
 }
 
+static int et510_remove(struct platform_device *pdev)
+{
+	struct et510_data *et510 = platform_get_drvdata(pdev);
 
+	if (!et510)
+		return 0;
 
+	/* Stop new opens first, then make existing descriptors observe removal. */
+	et510_chrdev_cleanup(et510);
+
+	mutex_lock(&et510->lock);
+	WRITE_ONCE(et510->removed, true);
+	et510_irq_disable_locked(et510);
+	et510_set_power_locked(et510, false);
+	mutex_unlock(&et510->lock);
+	wake_up_interruptible(&et510->waitq);
+
+	if (et510->sysfs_created)
+		device_remove_file(&pdev->dev, &dev_attr_device_prepare);
+	device_init_wakeup(&pdev->dev, false);
+	platform_set_drvdata(pdev, NULL);
+	kref_put(&et510->ref, et510_data_release);
+	return 0;
+}
+
+static const struct of_device_id et510_of_match[] = {
+	{ .compatible = "etspi,et510" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, et510_of_match);
+
+static struct platform_driver et510_driver = {
+	.probe = et510_probe,
+	.remove = et510_remove,
+	.driver = {
+		.name = ET510_DRV_NAME,
+		.of_match_table = et510_of_match,
+	},
+};
+
+static int __init et510_init(void)
+{
+	int ret;
+
+	et510_class = class_create(THIS_MODULE, ET510_CLASS_NAME);
+	if (IS_ERR(et510_class))
+		return PTR_ERR(et510_class);
+
+	ret = platform_driver_register(&et510_driver);
+	if (ret) {
+		class_destroy(et510_class);
+		et510_class = NULL;
+	}
+	return ret;
+}
+
+static void __exit et510_exit(void)
+{
+	platform_driver_unregister(&et510_driver);
+	if (et510_class)
+		class_destroy(et510_class);
+}
+
+module_init(et510_init);
+module_exit(et510_exit);
 
 MODULE_AUTHOR("Wang YuWei, <robert.wang@egistec.com>");
 MODULE_DESCRIPTION("SPI Interface for ET510");
