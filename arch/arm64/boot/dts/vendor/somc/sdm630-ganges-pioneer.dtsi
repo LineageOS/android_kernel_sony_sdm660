@@ -47,13 +47,11 @@
 	fpc1020 {
 		status = "ok";
 		compatible = "fpc,fpc1020";
-		interrupt-parent = <&tlmm>;
-		interrupts = <72 0x0>;
-		fpc,gpio_rst    = <&tlmm 20 0x0>;
-		fpc,gpio_irq    = <&tlmm 72 0x0>;
+		reset-gpios = <&tlmm 20 0x0>;
+		irq-gpios = <&tlmm 72 0x0>;
 		vdd_ana-supply = <&pm660l_l6>;
 		fpc,enable-on-boot;
-		fpc,enable-wakeup;
+		wakeup-source;
 		pinctrl-names = "fpc1020_reset_reset",
 							"fpc1020_reset_active",
 							"fpc1020_irq_active";
