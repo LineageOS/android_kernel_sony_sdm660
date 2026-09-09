@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copyright (C) 2010 - 2017 Novatek, Inc.
  *
@@ -21,11 +22,16 @@
 
 #include "nt36xxx.h"
 
+/* Sony factory/diagnostic companions are single-controller interfaces. */
+#define ts (nvt_get_primary())
+
 /*---For SMx3 use start---*/
 char *AA_tag = "Check 0xAA ";
 /*---For SMx3 use end---*/
 
 #if BOOT_UPDATE_FIRMWARE
+
+static void update_firmware_release(void);
 
 #define FW_BIN_SIZE_116KB 118784
 #define FW_BIN_SIZE FW_BIN_SIZE_116KB
@@ -35,7 +41,6 @@ char *AA_tag = "Check 0xAA ";
 #define SIZE_64KB 65536
 #define BLOCK_64KB_NUM 4
 
-const struct firmware *fw_entry = NULL;
 
 /*******************************************************
 Description:
@@ -44,40 +49,39 @@ Description:
 return:
 	Executive outcomes. 0---succeed. -1,-22---failed.
 *******************************************************/
-int32_t update_firmware_request(char *filename)
+static int32_t update_firmware_request(char *filename)
 {
-	int32_t ret = 0;
+	int32_t ret;
 
-	if (NULL == filename) {
-		return -1;
-	}
+	if (!filename)
+		return -EINVAL;
 
-	TP_LOGI("filename is %s", filename);
-
-	ret = request_firmware(&fw_entry, filename, &ts->client->dev);
+	update_firmware_release();
+	ret = request_firmware(&ts->fw_entry, filename, &ts->client->dev);
 	if (ret) {
 		TP_LOGE("firmware load failed, ret=%d", ret);
 		return ret;
 	}
 
-	// check bin file size (116kb)
-	if (fw_entry->size != FW_BIN_SIZE) {
-		TP_LOGE("bin file size not match. (%zu)", fw_entry->size);
-		return -EINVAL;
+	if (ts->fw_entry->size != FW_BIN_SIZE) {
+		TP_LOGE("bin file size not match. (%zu)", ts->fw_entry->size);
+		ret = -EINVAL;
+		goto err_release;
 	}
 
-	// check if FW version add FW version bar equals 0xFF
-	if (*(fw_entry->data + FW_BIN_VER_OFFSET) + *(fw_entry->data + FW_BIN_VER_BAR_OFFSET) != 0xFF) {
-		TP_LOGE("bin file FW_VER + FW_VER_BAR should be 0xFF!");
-		TP_LOGE("FW_VER=0x%02X, FW_VER_BAR=0x%02X",
-			*(fw_entry->data+FW_BIN_VER_OFFSET),
-			*(fw_entry->data+FW_BIN_VER_BAR_OFFSET));
-		return -EINVAL;
+	if (ts->fw_entry->data[FW_BIN_VER_OFFSET] +
+	    ts->fw_entry->data[FW_BIN_VER_BAR_OFFSET] != 0xFF) {
+		TP_LOGE("invalid firmware version complement");
+		ret = -EINVAL;
+		goto err_release;
 	}
 
-	ts->sw_fw_ver = *(fw_entry->data + FW_BIN_VER_OFFSET);
-
+	ts->sw_fw_ver = ts->fw_entry->data[FW_BIN_VER_OFFSET];
 	return 0;
+
+err_release:
+	update_firmware_release();
+	return ret;
 }
 
 /*******************************************************
@@ -89,10 +93,10 @@ return:
 *******************************************************/
 void update_firmware_release(void)
 {
-	if (fw_entry) {
-		release_firmware(fw_entry);
+	if (ts && ts->fw_entry) {
+		release_firmware(ts->fw_entry);
+		ts->fw_entry = NULL;
 	}
-	fw_entry=NULL;
 }
 
 /*******************************************************
@@ -103,7 +107,7 @@ return:
 	Executive outcomes. 0---need update. 1---need not
 	update.
 *******************************************************/
-int32_t Check_FW_Ver(void)
+static int32_t Check_FW_Ver(void)
 {
 	uint8_t buf[16] = {0};
 	int32_t ret = 0;
@@ -130,8 +134,8 @@ int32_t Check_FW_Ver(void)
 
 	TP_LOGI("IC FW Ver = 0x%02X, FW Ver Bar = 0x%02X", buf[1], buf[2]);
 	TP_LOGI("Bin FW Ver = 0x%02X, FW ver Bar = 0x%02X",
-			fw_entry->data[FW_BIN_VER_OFFSET],
-			fw_entry->data[FW_BIN_VER_BAR_OFFSET]);
+			ts->fw_entry->data[FW_BIN_VER_OFFSET],
+			ts->fw_entry->data[FW_BIN_VER_BAR_OFFSET]);
 
 	// check IC FW_VER + FW_VER_BAR equals 0xFF or not, need to update if not
 	if ((buf[1] + buf[2]) != 0xFF) {
@@ -140,7 +144,7 @@ int32_t Check_FW_Ver(void)
 	}
 
 	// compare IC and binary FW version
-	if (buf[1] > fw_entry->data[FW_BIN_VER_OFFSET])
+	if (buf[1] > ts->fw_entry->data[FW_BIN_VER_OFFSET])
 		return 1;
 	else
 		return 0;
@@ -210,7 +214,7 @@ return:
 	Executive outcomes. 0---checksum not match.
 	1---checksum match. -1--- checksum read failed.
 *******************************************************/
-int32_t Check_CheckSum(void)
+static int32_t Check_CheckSum(void)
 {
 	uint8_t buf[64] = {0};
 	uint32_t XDATA_Addr = ts->mmap->READ_FLASH_CHECKSUM_ADDR;
@@ -228,7 +232,7 @@ int32_t Check_CheckSum(void)
 		return -1;
 	}
 
-	fw_bin_size = fw_entry->size;
+	fw_bin_size = ts->fw_entry->size;
 
 	for (i = 0; i < BLOCK_64KB_NUM; i++) {
 		if (fw_bin_size > (i * SIZE_64KB)) {
@@ -236,7 +240,7 @@ int32_t Check_CheckSum(void)
 			len_in_blk = min(fw_bin_size - i * SIZE_64KB, (size_t)SIZE_64KB);
 			WR_Filechksum[i] = i + 0x00 + 0x00 + (((len_in_blk - 1) >> 8) & 0xFF) + ((len_in_blk - 1) & 0xFF);
 			for (k = 0; k < len_in_blk; k++) {
-				WR_Filechksum[i] += fw_entry->data[k + i * SIZE_64KB];
+				WR_Filechksum[i] += ts->fw_entry->data[k + i * SIZE_64KB];
 			}
 			WR_Filechksum[i] = 65535 - WR_Filechksum[i] + 1;
 
@@ -381,7 +385,7 @@ Description:
 return:
 	Executive outcomes. 0---succeed. negative---failed.
 *******************************************************/
-int32_t Erase_Flash(void)
+static int32_t Erase_Flash(void)
 {
 	uint8_t buf[64] = {0};
 	int32_t ret = 0;
@@ -486,10 +490,10 @@ int32_t Erase_Flash(void)
 		}
 	}
 
-	if (fw_entry->size % FLASH_SECTOR_SIZE)
-		count = fw_entry->size / FLASH_SECTOR_SIZE + 1;
+	if (ts->fw_entry->size % FLASH_SECTOR_SIZE)
+		count = ts->fw_entry->size / FLASH_SECTOR_SIZE + 1;
 	else
-		count = fw_entry->size / FLASH_SECTOR_SIZE;
+		count = ts->fw_entry->size / FLASH_SECTOR_SIZE;
 
 	for(i = 0; i < count; i++) {
 		// Write Enable
@@ -604,7 +608,7 @@ Description:
 return:
 	Executive outcomes. 0---succeed. negative---failed.
 *******************************************************/
-int32_t Write_Flash(void)
+static int32_t Write_Flash(void)
 {
 	uint8_t buf[64] = {0};
 	uint32_t XDATA_Addr = ts->mmap->RW_FLASH_DATA_ADDR;
@@ -625,10 +629,10 @@ int32_t Write_Flash(void)
 		return ret;
 	}
 
-	if (fw_entry->size % 256)
-		count = fw_entry->size / 256 + 1;
+	if (ts->fw_entry->size % 256)
+		count = ts->fw_entry->size / 256 + 1;
 	else
-		count = fw_entry->size / 256;
+		count = ts->fw_entry->size / 256;
 
 	for (i = 0; i < count; i++) {
 		Flash_Address = i * 256;
@@ -665,10 +669,10 @@ int32_t Write_Flash(void)
 		}
 
 		// Write Page : 256 bytes
-		for (j = 0; j < min(fw_entry->size - i * 256, (size_t)256); j += 32) {
+		for (j = 0; j < min(ts->fw_entry->size - i * 256, (size_t)256); j += 32) {
 			buf[0] = (XDATA_Addr + j) & 0xFF;
 			for (k = 0; k < 32; k++) {
-				buf[1 + k] = fw_entry->data[Flash_Address + j + k];
+				buf[1 + k] = ts->fw_entry->data[Flash_Address + j + k];
 			}
 			ret = CTP_I2C_WRITE(ts->client, I2C_BLDR_Address, buf, 33);
 			if (ret < 0) {
@@ -676,13 +680,13 @@ int32_t Write_Flash(void)
 				return ret;
 			}
 		}
-		if (fw_entry->size - Flash_Address >= 256)
+		if (ts->fw_entry->size - Flash_Address >= 256)
 			tmpvalue=(Flash_Address >> 16) + ((Flash_Address >> 8) & 0xFF) + (Flash_Address & 0xFF) + 0x00 + (255);
 		else
-			tmpvalue=(Flash_Address >> 16) + ((Flash_Address >> 8) & 0xFF) + (Flash_Address & 0xFF) + 0x00 + (fw_entry->size - Flash_Address - 1);
+			tmpvalue=(Flash_Address >> 16) + ((Flash_Address >> 8) & 0xFF) + (Flash_Address & 0xFF) + 0x00 + (ts->fw_entry->size - Flash_Address - 1);
 
-		for (k = 0;k < min(fw_entry->size - Flash_Address,(size_t)256); k++)
-			tmpvalue += fw_entry->data[Flash_Address + k];
+		for (k = 0;k < min(ts->fw_entry->size - Flash_Address,(size_t)256); k++)
+			tmpvalue += ts->fw_entry->data[Flash_Address + k];
 
 		tmpvalue = 255 - tmpvalue + 1;
 
@@ -693,7 +697,7 @@ int32_t Write_Flash(void)
 		buf[3] = ((Flash_Address >> 8) & 0xFF);
 		buf[4] = (Flash_Address & 0xFF);
 		buf[5] = 0x00;
-		buf[6] = min(fw_entry->size - Flash_Address,(size_t)256) - 1;
+		buf[6] = min(ts->fw_entry->size - Flash_Address,(size_t)256) - 1;
 		buf[7] = tmpvalue;
 		ret = CTP_I2C_WRITE(ts->client, I2C_HW_Address, buf, 8);
 		if (ret < 0) {
@@ -779,7 +783,7 @@ Description:
 return:
 	Executive outcomes. 0---succeed. negative---failed.
 *******************************************************/
-int32_t Verify_Flash(void)
+static int32_t Verify_Flash(void)
 {
 	uint8_t buf[64] = {0};
 	uint32_t XDATA_Addr = ts->mmap->READ_FLASH_CHECKSUM_ADDR;
@@ -792,7 +796,7 @@ int32_t Verify_Flash(void)
 	size_t len_in_blk = 0;
 	int32_t retry = 0;
 
-	fw_bin_size = fw_entry->size;
+	fw_bin_size = ts->fw_entry->size;
 
 	for (i = 0; i < BLOCK_64KB_NUM; i++) {
 		if (fw_bin_size > (i * SIZE_64KB)) {
@@ -800,7 +804,7 @@ int32_t Verify_Flash(void)
 			len_in_blk = min(fw_bin_size - i * SIZE_64KB, (size_t)SIZE_64KB);
 			WR_Filechksum[i] = i + 0x00 + 0x00 + (((len_in_blk - 1) >> 8) & 0xFF) + ((len_in_blk - 1) & 0xFF);
 			for (k = 0; k < len_in_blk; k++) {
-				WR_Filechksum[i] += fw_entry->data[k + i * SIZE_64KB];
+				WR_Filechksum[i] += ts->fw_entry->data[k + i * SIZE_64KB];
 			}
 			WR_Filechksum[i] = 65535 - WR_Filechksum[i] + 1;
 
@@ -882,7 +886,7 @@ Description:
 return:
 	Executive outcomes. 0---succeed. negative---failed.
 *******************************************************/
-int32_t Update_Firmware(void)
+static int32_t Update_Firmware(void)
 {
 	int32_t ret = 0;
 
@@ -936,7 +940,7 @@ return:
 *******************************************************/
 #define NVT_FLASH_END_FLAG_LEN 3
 #define NVT_FLASH_END_FLAG_ADDR 0x1AFFD
-int32_t nvt_check_flash_end_flag(void)
+static int32_t nvt_check_flash_end_flag(void)
 {
 	uint8_t buf[8] = {0};
 	uint8_t nvt_end_flag[NVT_FLASH_END_FLAG_LEN + 1] = {0};
@@ -1015,7 +1019,8 @@ int32_t nvt_check_flash_end_flag(void)
 	}
 
 	//buf[3:5] => NVT End Flag
-	strncpy(nvt_end_flag, &buf[3], NVT_FLASH_END_FLAG_LEN);
+	memcpy(nvt_end_flag, &buf[3], NVT_FLASH_END_FLAG_LEN);
+	nvt_end_flag[NVT_FLASH_END_FLAG_LEN] = '\0';
 	TP_LOGI("nvt_end_flag = %s (%02X %02X %02X)",
 		nvt_end_flag, buf[3], buf[4], buf[5]);
 

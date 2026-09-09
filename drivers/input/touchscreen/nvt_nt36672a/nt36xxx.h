@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copyright (C) 2010 - 2017 Novatek, Inc.
  *
@@ -18,8 +19,10 @@
 #ifndef _LINUX_NVT_TOUCH_H
 #define _LINUX_NVT_TOUCH_H
 
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/input.h>
+#include <linux/workqueue.h>
 #include "smx3_touch_log.h"
 
 #ifdef CONFIG_HAS_EARLYSUSPEND
@@ -28,10 +31,12 @@
 
 #include "nt36xxx_mem_map.h"
 
-#define NVT_DEBUG 1
+#define NVT_DEBUG 0
+#define NVT_XBUF_LEN 1025
 
 /*---For SMx3 use start---*/
 extern int32_t smx3_probe_log_proc_init(void);
+extern void smx3_probe_log_proc_remove(void);
 extern int32_t Init_BootLoader(void);
 extern int32_t Resume_PD(void);
 extern int32_t nvt_read_project_info(void);
@@ -61,7 +66,6 @@ extern int32_t nvt_read_project_info(void);
 #define TP_SOURCE_UNKNOWN	0xFF
 
 #define TP_CHECK_HWID 1
-#define TP_READ_LCDID_PIN 55
 #define TP_DRIVER_VER 0x0001
 #define TP_DISABLE_BTN 1
 
@@ -78,11 +82,6 @@ extern int32_t nvt_read_project_info(void);
 
 /*---For SMx3 use end---*/
 
-//---GPIO number---
-#define NVTTOUCH_RST_PIN 980
-#define NVTTOUCH_INT_PIN 45
-
-
 //---INT trigger mode---
 //#define IRQ_TYPE_EDGE_RISING 1
 //#define IRQ_TYPE_EDGE_FALLING 2
@@ -94,13 +93,6 @@ extern int32_t nvt_read_project_info(void);
 #define I2C_BLDR_Address 0x01
 #define I2C_FW_Address 0x01
 #define I2C_HW_Address 0x62
-
-#if NVT_DEBUG
-#define NVT_LOG(fmt, args...)    pr_err("[%s] %s %d: " fmt, NVT_I2C_NAME, __func__, __LINE__, ##args)
-#else
-#define NVT_LOG(fmt, args...)    pr_info("[%s] %s %d: " fmt, NVT_I2C_NAME, __func__, __LINE__, ##args)
-#endif
-#define NVT_ERR(fmt, args...)    pr_err("[%s] %s %d: " fmt, NVT_I2C_NAME, __func__, __LINE__, ##args)
 
 //---Input device info.---
 #define NVT_TS_NAME "NVTCapacitiveTouchScreen"
@@ -117,18 +109,42 @@ extern const uint16_t touch_key_array[TOUCH_KEY_NUM];
 #define TOUCH_FORCE_NUM 1000
 
 /* Enable only when module have tp reset pin and connected to host */
+#ifdef CONFIG_TOUCHSCREEN_NT36672_HW_RESET
+#define NVT_TOUCH_SUPPORT_HW_RST 1
+#else
 #define NVT_TOUCH_SUPPORT_HW_RST 0
+#endif
 
 //---Customerized func.---
+#ifdef CONFIG_TOUCHSCREEN_NT36672_RAW_PROC
 #define NVT_TOUCH_PROC 1
+#else
+#define NVT_TOUCH_PROC 0
+#endif
+#ifdef CONFIG_TOUCHSCREEN_NT36672_EXT_PROC
 #define NVT_TOUCH_EXT_PROC 1
+#else
+#define NVT_TOUCH_EXT_PROC 0
+#endif
+#ifdef CONFIG_TOUCHSCREEN_NT36672_MP_TEST
 #define NVT_TOUCH_MP 1
+#else
+#define NVT_TOUCH_MP 0
+#endif
 #define MT_PROTOCOL_B 1
+#ifdef CONFIG_TOUCHSCREEN_NT36672_WAKE_GESTURE
+#define WAKEUP_GESTURE 1
+#else
 #define WAKEUP_GESTURE 0
+#endif
 #if WAKEUP_GESTURE
 extern const uint16_t gesture_key_array[];
 #endif
+#ifdef CONFIG_TOUCHSCREEN_NT36672_BOOT_UPDATE
 #define BOOT_UPDATE_FIRMWARE 1
+#else
+#define BOOT_UPDATE_FIRMWARE 0
+#endif
 #define BOOT_UPDATE_FIRMWARE_NAME "novatek_ts_fw.bin"
 
 /* for DP */
@@ -138,16 +154,22 @@ extern const uint16_t gesture_key_array[];
 #define BOOT_UPDATE_FIRMWARE_NAME_TM "SM23_TM_08_PID5404.bin"
 
 //---ESD Protect.---
+#ifdef CONFIG_TOUCHSCREEN_NT36672_ESD_PROTECT
+#define NVT_TOUCH_ESD_PROTECT 1
+#else
 #define NVT_TOUCH_ESD_PROTECT 0
+#endif
 #define NVT_TOUCH_ESD_CHECK_PERIOD 1500	/* ms */
+
+struct firmware;
 
 struct nvt_ts_data {
 	struct i2c_client *client;
 	struct input_dev *input_dev;
-	struct work_struct nvt_work;
 	struct work_struct nvt_fwu_work;
+	struct workqueue_struct *fwu_wq;
 	uint16_t addr;
-	int8_t phys[32];
+	char phys[32];
 #if defined(CONFIG_FB)
 	struct notifier_block fb_notif;
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
@@ -161,11 +183,11 @@ struct nvt_ts_data {
 	uint8_t max_touch_num;
 	uint8_t max_button_num;
 	uint32_t int_trigger_type;
-	int32_t irq_gpio;
-	uint32_t irq_flags;
-	int32_t reset_gpio;
-	uint32_t reset_flags;
+	struct gpio_desc *irq_gpio;
+	struct gpio_desc *reset_gpio;
+	struct gpio_desc *lcd_id_gpio;
 	struct mutex lock;
+	struct mutex xfer_lock;
 #if NVT_IRQ_CONTROL
 	struct mutex irq_lock;
 #endif
@@ -173,6 +195,12 @@ struct nvt_ts_data {
 	uint8_t carrier_system;
 	uint16_t nvt_pid;
 	uint8_t *xbuf;
+	bool awake;
+	bool irq_requested;
+	bool irq_enabled;
+	bool irq_wake_enabled;
+	bool input_registered;
+	bool sysfs_created;
 /*---For SMx3 use start---*/
 	struct kobject *touchscreen_link;
 	uint8_t mb_hw_id;
@@ -183,16 +211,11 @@ struct nvt_ts_data {
 #endif
 #if BOOT_UPDATE_FIRMWARE
 	uint8_t sw_fw_ver;
+	const struct firmware *fw_entry;
 #endif
 /*---For SMx3 use end---*/
 };
 
-#if NVT_TOUCH_PROC
-struct nvt_flash_data{
-	rwlock_t lock;
-	struct i2c_client *client;
-};
-#endif
 
 typedef enum {
 	RESET_STATE_INIT = 0xA0,// IC reset
@@ -210,8 +233,8 @@ typedef enum {
 	EVENT_MAP_PROJECTID                     = 0x9A,
 } I2C_EVENT_MAP;
 
-//---extern structures---
-extern struct nvt_ts_data *ts;
+//---shared driver context accessor---
+extern struct nvt_ts_data *nvt_get_primary(void);
 
 //---extern functions---
 extern int32_t CTP_I2C_READ(struct i2c_client *client, uint16_t address, uint8_t *buf, uint16_t len);
@@ -226,4 +249,25 @@ extern int32_t nvt_check_fw_status(void);
 extern void nvt_esd_check_enable(uint8_t enable);
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 extern void nvt_stop_crc_reboot(void);
+
+#if BOOT_UPDATE_FIRMWARE
+extern void Boot_Update_Firmware(struct work_struct *work);
+#endif
+#if NVT_TOUCH_EXT_PROC
+extern void nvt_change_mode(uint8_t mode);
+extern uint8_t nvt_get_fw_pipe(void);
+extern void nvt_read_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr);
+extern void nvt_get_mdata(int32_t *buf, uint8_t *m_x_num, uint8_t *m_y_num);
+#endif
+#if NVT_TOUCH_PROC
+extern void nvt_flash_proc_remove(void);
+#endif
+#if NVT_TOUCH_EXT_PROC
+extern int32_t nvt_extra_proc_init(void);
+extern void nvt_extra_proc_remove(void);
+#endif
+#if NVT_TOUCH_MP
+extern int32_t nvt_mp_proc_init(void);
+extern void nvt_mp_proc_remove(void);
+#endif
 #endif /* _LINUX_NVT_TOUCH_H */

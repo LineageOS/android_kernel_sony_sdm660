@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copyright (C) 2010 - 2017 Novatek, Inc.
  *
@@ -22,6 +23,13 @@
 #include <linux/delay.h>
 
 #include "nt36xxx.h"
+
+/* Sony factory/diagnostic companions are single-controller interfaces. */
+#define ts (nvt_get_primary())
+
+#define NVT_PROBE_LOG "smx3_probe_log"
+static struct proc_dir_entry *SMx3_proc_probe_log_entry;
+
 
 #if NVT_TOUCH_EXT_PROC
 #define NVT_FW_VERSION "nvt_fw_version"
@@ -57,10 +65,8 @@ static struct proc_dir_entry *NVT_proc_diff_entry;
 static struct proc_dir_entry *NVT_proc_projectinfo_entry;
 #endif
 #define NVT_BEFORE_DIFF "nvt_before_diff"
-#define NVT_PROBE_LOG "smx3_probe_log"
 #define NVT_FW_VER_CHECK "smx3_fw_ver_check"
 static struct proc_dir_entry *NVT_proc_before_diff_entry;
-static struct proc_dir_entry *SMx3_proc_probe_log_entry;
 static struct proc_dir_entry *SMx3_proc_fw_ver_check_entry;
 
 #if BOOT_UPDATE_FIRMWARE
@@ -249,7 +255,7 @@ Description:
 return:
 	n.a.
 *******************************************************/
-void nvt_read_mdata_rss(uint32_t xdata_i_addr, uint32_t xdata_q_addr, uint32_t xdata_btn_i_addr, uint32_t xdata_btn_q_addr)
+static void nvt_read_mdata_rss(uint32_t xdata_i_addr, uint32_t xdata_q_addr, uint32_t xdata_btn_i_addr, uint32_t xdata_btn_q_addr)
 {
 	int i = 0;
 
@@ -452,14 +458,14 @@ static int32_t nvt_baseline_open(struct inode *inode, struct file *file)
 	nvt_change_mode(TEST_MODE_2);
 
 	if (nvt_check_fw_status()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
 	if (nvt_get_fw_info()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
@@ -517,14 +523,14 @@ static int32_t nvt_raw_open(struct inode *inode, struct file *file)
 	nvt_change_mode(TEST_MODE_2);
 
 	if (nvt_check_fw_status()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
 	if (nvt_get_fw_info()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
@@ -589,14 +595,14 @@ static int32_t nvt_diff_open(struct inode *inode, struct file *file)
 	nvt_change_mode(TEST_MODE_2);
 
 	if (nvt_check_fw_status()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
 	if (nvt_get_fw_info()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
@@ -655,14 +661,14 @@ static int32_t nvt_before_diff_open(struct inode *inode, struct file *file)
 	nvt_change_mode(TEST_MODE_1);
 
 	if (nvt_check_fw_status()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
 	if (nvt_get_fw_info()) {
+		nvt_change_mode(NORMAL_MODE);
 		mutex_unlock(&ts->lock);
-		TP_LOGI("---");
 		return -EAGAIN;
 	}
 
@@ -857,6 +863,46 @@ static const struct file_operations smx3_fw_ver_verify_fops = {
 #endif
 /*---For SMx3 use end---*/
 
+void nvt_extra_proc_remove(void)
+{
+#if BOOT_UPDATE_FIRMWARE
+	if (SMx3_proc_fw_ver_verify_entry) {
+		proc_remove(SMx3_proc_fw_ver_verify_entry);
+		SMx3_proc_fw_ver_verify_entry = NULL;
+	}
+#endif
+	if (SMx3_proc_fw_ver_check_entry) {
+		proc_remove(SMx3_proc_fw_ver_check_entry);
+		SMx3_proc_fw_ver_check_entry = NULL;
+	}
+#if NVT_PROJECT_INFO_READ
+	if (NVT_proc_projectinfo_entry) {
+		proc_remove(NVT_proc_projectinfo_entry);
+		NVT_proc_projectinfo_entry = NULL;
+	}
+#endif
+	if (NVT_proc_before_diff_entry) {
+		proc_remove(NVT_proc_before_diff_entry);
+		NVT_proc_before_diff_entry = NULL;
+	}
+	if (NVT_proc_diff_entry) {
+		proc_remove(NVT_proc_diff_entry);
+		NVT_proc_diff_entry = NULL;
+	}
+	if (NVT_proc_raw_entry) {
+		proc_remove(NVT_proc_raw_entry);
+		NVT_proc_raw_entry = NULL;
+	}
+	if (NVT_proc_baseline_entry) {
+		proc_remove(NVT_proc_baseline_entry);
+		NVT_proc_baseline_entry = NULL;
+	}
+	if (NVT_proc_fw_version_entry) {
+		proc_remove(NVT_proc_fw_version_entry);
+		NVT_proc_fw_version_entry = NULL;
+	}
+}
+
 /*******************************************************
 Description:
 	Novatek touchscreen extra function proc. file node
@@ -948,6 +994,7 @@ int32_t nvt_extra_proc_init(void)
 
 	/*---For SMx3 use start---*/
 add_proc_fail:
+	nvt_extra_proc_remove();
 	return -ENOMEM;
 	/*---For SMx3 use end---*/
 }
@@ -966,16 +1013,9 @@ static int32_t c_smx3_probe_log_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-const struct seq_operations smx3_probe_log_seq_ops = {
-	.start  = c_start,
-	.next   = c_next,
-	.stop   = c_stop,
-	.show   = c_smx3_probe_log_show
-};
-
 static int32_t smx3_probe_log_open(struct inode *inode, struct file *file)
 {
-	return seq_open(file, &smx3_probe_log_seq_ops);
+	return single_open(file, c_smx3_probe_log_show, NULL);
 }
 
 static const struct file_operations smx3_probe_log_fops = {
@@ -983,7 +1023,7 @@ static const struct file_operations smx3_probe_log_fops = {
 	.open = smx3_probe_log_open,
 	.read = seq_read,
 	.llseek = seq_lseek,
-	.release = seq_release,
+	.release = single_release,
 };
 
 int32_t smx3_probe_log_proc_init(void)
@@ -1000,4 +1040,12 @@ int32_t smx3_probe_log_proc_init(void)
 	}
 
 	return ret;
+}
+
+void smx3_probe_log_proc_remove(void)
+{
+	if (SMx3_proc_probe_log_entry) {
+		proc_remove(SMx3_proc_probe_log_entry);
+		SMx3_proc_probe_log_entry = NULL;
+	}
 }

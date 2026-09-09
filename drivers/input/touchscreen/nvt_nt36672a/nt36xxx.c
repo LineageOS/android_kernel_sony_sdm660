@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copyright (C) 2010 - 2017 Novatek, Inc.
  *
@@ -20,12 +21,10 @@
 #include <linux/delay.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
-#include <linux/gpio.h>
+#include <linux/gpio/consumer.h>
 #include <linux/proc_fs.h>
-#include <asm/uaccess.h>
 #include <linux/input/mt.h>
 #include <linux/pm_wakeup.h>
-#include <linux/of_gpio.h>
 #include <linux/of_irq.h>
 #include <linux/uaccess.h>
 
@@ -36,7 +35,9 @@
 #include <linux/earlysuspend.h>
 #endif
 
+#define NVT_DEFINE_MEMORY_MAPS
 #include "nt36xxx.h"
+#undef NVT_DEFINE_MEMORY_MAPS
 #if NVT_TOUCH_ESD_PROTECT
 #include <linux/jiffies.h>
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
@@ -62,14 +63,13 @@ extern int32_t nvt_extra_proc_init(void);
 extern int32_t nvt_mp_proc_init(void);
 #endif
 
-struct nvt_ts_data *ts;
+static struct nvt_ts_data *ts;
 
-static struct workqueue_struct *nvt_wq;
+struct nvt_ts_data *nvt_get_primary(void)
+{
+	return READ_ONCE(ts);
+}
 
-#if BOOT_UPDATE_FIRMWARE
-static struct workqueue_struct *nvt_fwu_wq;
-extern void Boot_Update_Firmware(struct work_struct *work);
-#endif
 
 #if defined(CONFIG_FB)
 static int fb_notifier_callback(struct notifier_block *self, unsigned long event, void *data);
@@ -104,12 +104,8 @@ const uint16_t gesture_key_array[] = {
 };
 #endif
 
-static uint8_t bTouchIsAwake = 0;
 
 /*---For SMx3 use start---*/
-uint32_t last_input_x = -1;
-uint32_t last_input_y = -1;
-
 /*******************************************************
  *Description:
  *	SMx3 touchscreen translate tp->source code to text
@@ -118,7 +114,7 @@ uint32_t last_input_y = -1;
  *return:
  *	Executive outcomes: tp source code.
  *******************************************************/
-char *smx3_tp_source_to_text(void)
+static char *smx3_tp_source_to_text(void)
 {
 	TP_LOGD("+++");
 
@@ -144,7 +140,7 @@ char *smx3_tp_source_to_text(void)
  *return:
  *	Executive outcomes: tp source code.
  *******************************************************/
-uint8_t smx3_check_project_info(void)
+static uint8_t smx3_check_project_info(void)
 {
 	uint8_t ret = 0xFF;
 
@@ -185,208 +181,162 @@ uint8_t smx3_check_project_info(void)
  *******************************************************/
 int32_t nvt_read_project_info(void)
 {
-	uint8_t buf[3 + PROJECT_INFO_LEN] = {0};
-	int32_t ret = 0;
+	uint8_t buf[3 + PROJECT_INFO_LEN] = { 0 };
+	int32_t ret;
 	unsigned char i;
 
-	TP_LOGD("+++");
-
-	/*---Stop CRC check to prevent IC auto reboot--- */
 	nvt_stop_crc_reboot();
 
-	/* Step 1 : initial bootloader */
 	ret = Init_BootLoader();
 	if (ret)
-		return ret;
-
-	/* Step 2 : Resume PD */
+		goto out_reset;
 	ret = Resume_PD();
 	if (ret)
-		return ret;
+		goto out_reset;
 
-	/* Step 3 : unlock */
 	buf[0] = 0x00;
 	buf[1] = 0x35;
 	ret = CTP_I2C_WRITE(ts->client, I2C_HW_Address, buf, 2);
-	if (ret < 0) {
-		TP_LOGE("write unlock error!!(%d)", ret);
-		return ret;
-	}
-
+	if (ret < 0)
+		goto out_reset;
 	msleep(20);
 
-	/* Step 4 : Flash Read Command */
 	buf[0] = 0x00;
 	buf[1] = 0x03;
-	buf[2] = (PROJECT_INFO_ADDR >> 16) & 0xFF; /* Addr_H */
-	buf[3] = (PROJECT_INFO_ADDR >> 8) & 0xFF; /* Addr_M */
-	buf[4] = PROJECT_INFO_ADDR & 0xFF; /* Addr_L */
-	buf[5] = (PROJECT_INFO_LEN >> 8) & 0xFF; /* Len_H */
-	buf[6] = PROJECT_INFO_LEN & 0xFF; /* Len_L */
+	buf[2] = (PROJECT_INFO_ADDR >> 16) & 0xFF;
+	buf[3] = (PROJECT_INFO_ADDR >> 8) & 0xFF;
+	buf[4] = PROJECT_INFO_ADDR & 0xFF;
+	buf[5] = (PROJECT_INFO_LEN >> 8) & 0xFF;
+	buf[6] = PROJECT_INFO_LEN & 0xFF;
 	ret = CTP_I2C_WRITE(ts->client, I2C_HW_Address, buf, 7);
-	if (ret < 0) {
-		TP_LOGE("write Read Command error!!(%d)", ret);
-		return ret;
-	}
-
+	if (ret < 0)
+		goto out_reset;
 	msleep(20);
 
-	/* Check 0xAA (Read Command) */
 	buf[0] = 0x00;
 	buf[1] = 0x00;
 	ret = CTP_I2C_READ(ts->client, I2C_HW_Address, buf, 2);
-	if (ret < 0) {
-		TP_LOGE("Check 0xAA (Read Command) error!!(%d)", ret);
-		return ret;
-	}
+	if (ret < 0)
+		goto out_reset;
 	if (buf[1] != 0xAA) {
-		TP_LOGE("Check 0xAA (Read Command) error!! status=0x%02X",
-			buf[1]);
-		return -EPERM;
+		ret = -EIO;
+		goto out_reset;
 	}
-
 	msleep(20);
 
-	/* Step 5 : Read Flash Data */
 	buf[0] = 0xFF;
 	buf[1] = (ts->mmap->READ_FLASH_CHECKSUM_ADDR >> 16) & 0xFF;
 	buf[2] = (ts->mmap->READ_FLASH_CHECKSUM_ADDR >> 8) & 0xFF;
 	ret = CTP_I2C_WRITE(ts->client, I2C_BLDR_Address, buf, 3);
-	if (ret < 0) {
-		TP_LOGE("change index error!! (%d)", ret);
-		return ret;
-	}
-
+	if (ret < 0)
+		goto out_reset;
 	msleep(20);
 
-	/* Read Back */
 	buf[0] = ts->mmap->READ_FLASH_CHECKSUM_ADDR & 0xFF;
 	ret = CTP_I2C_READ(ts->client, I2C_BLDR_Address, buf,
-		3 + PROJECT_INFO_LEN);
-	if (ret < 0) {
-		TP_LOGE("Read Back error!! (%d)", ret);
-		return ret;
-	}
-
-	/* TP_LOGI("Project info = 0x%02X%02X%02X%02X%02X%02X%02X%02X",
-	 * buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10]);
-	 */
+			   3 + PROJECT_INFO_LEN);
+	if (ret < 0)
+		goto out_reset;
 
 	for (i = 0; i < PROJECT_INFO_LEN_VALID; i++)
 		ts->project_info[i] = buf[i + 3];
+	ret = 0;
 
-	/* Step 6 : Bootloader Reset */
+out_reset:
 	nvt_bootloader_reset();
-	nvt_check_fw_reset_state(RESET_STATE_INIT);
-
-	TP_LOGD("---");
-
-	return 0;
+	if (!ret)
+		ret = nvt_check_fw_reset_state(RESET_STATE_INIT);
+	return ret;
 }
 #endif /* #if NVT_PROJECT_INFO_READ */
 
+#if NVT_IRQ_CONTROL
+static int smx3_enable_irq(bool enable, bool no_sync);
+#endif
+
 static int smx3_get_irq_depth(void)
 {
-	struct irq_desc *desc = irq_to_desc(ts->client->irq);
-
-	if (!desc) {
-		TP_LOGI("irq depth is null");
-		return 0;
-	}
-
-	return desc->depth;
+	if (!ts || !ts->irq_requested)
+		return 1;
+	return READ_ONCE(ts->irq_enabled) ? 0 : 1;
 }
 
 #if NVT_STAMINA_MODE
-int32_t nvt_change_scan_rate(bool tp_rate)
+static int32_t nvt_change_scan_rate(bool tp_rate)
 {
-	int32_t i, retry = 5;
-	uint8_t buf[3] = {0};
-	int ret = 0;
-
-	TP_LOGI("+++");
-	TP_LOGI("TP_RATE = %s", tp_rate ? "60Hz" : "120Hz");
+	uint8_t buf[3] = { 0 };
+	int ret;
+	int i;
 
 	mutex_lock(&ts->lock);
-
-	/*--- set xdata index to EVENT BUF ADDR ---*/
 	buf[0] = 0xFF;
 	buf[1] = (ts->mmap->EVENT_BUF_ADDR >> 16) & 0xFF;
 	buf[2] = (ts->mmap->EVENT_BUF_ADDR >> 8) & 0xFF;
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+	ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+	if (ret < 0)
+		goto out;
 
-	for (i = 0; i < retry; i++) {
-		/*--- set cmd status--- */
+	ret = -ETIMEDOUT;
+	for (i = 0; i < 5; i++) {
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = HOST_CMD_CHANGE_SCAN_RATE;
 		buf[2] = tp_rate ? 0x11 : 0x10;
-		CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
-
+		if (CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3) < 0) {
+			ret = -EIO;
+			break;
+		}
 		msleep(20);
 
-		/*--- read cmd status--- */
 		buf[0] = EVENT_MAP_HOST_CMD;
 		buf[1] = 0xFF;
-		CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 2);
-		if (buf[1] == 0x00)
+		if (CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 2) < 0) {
+			ret = -EIO;
 			break;
+		}
+		if (buf[1] == 0x00) {
+			ret = 0;
+			break;
+		}
 	}
-
-	if (i == retry) {
-		TP_LOGE("CMD failed, buf[1]=0x%02X", buf[1]);
-		ret = -1;
-	} else {
-		TP_LOGI("CMD success, tried %d times", i);
-	}
-
+out:
 	mutex_unlock(&ts->lock);
-
-	TP_LOGI("---");
-
 	return ret;
 }
 #endif
 
 #if NVT_DOZE_MODE_FINC
-int32_t nvt_enter_doze_mode(void)
+static int32_t nvt_enter_doze_mode(void)
 {
-	uint8_t buf[3] = {0};
+	uint8_t buf[2] = { EVENT_MAP_HOST_CMD, 0x11 };
+	int ret;
 
-	TP_LOGI("+++");
+	ret = smx3_enable_irq(false, false);
+	if (ret)
+		return ret;
 
 	mutex_lock(&ts->lock);
-
-	disable_irq(ts->client->irq);
-
-	/*--- write i2c command to enter "deep sleep mode" ---*/
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = 0x11;
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 2);
-
+	ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, sizeof(buf));
 	mutex_unlock(&ts->lock);
 
-	TP_LOGI("---");
-
-	return 0;
+	if (ret < 0)
+		(void)smx3_enable_irq(true, false);
+	return ret < 0 ? ret : 0;
 }
 
-int32_t nvt_enter_normal_mode(void)
+static int32_t nvt_enter_normal_mode(void)
 {
 	TP_LOGI("+++");
 
 	mutex_lock(&ts->lock);
 #if NVT_TOUCH_SUPPORT_HW_RST
-	gpio_set_value(ts->reset_gpio, 1);
+	if (ts->reset_gpio)
+		gpiod_set_value_cansleep(ts->reset_gpio, 1);
 #endif
 	nvt_bootloader_reset();
-
-	enable_irq(ts->client->irq);
-
 	mutex_unlock(&ts->lock);
 
 	TP_LOGI("---");
-
-	return 0;
+	return smx3_enable_irq(true, false);
 }
 #endif
 
@@ -394,53 +344,31 @@ int32_t nvt_enter_normal_mode(void)
 #define ENABLE_IRQ_DELAY_MS 20
 static int smx3_enable_irq(bool enable, bool no_sync)
 {
-	int ret;
+	bool changed = false;
 
-	TP_LOGD("+++");
+	if (!ts || !ts->irq_requested || ts->client->irq <= 0)
+		return -ENODEV;
 
 	mutex_lock(&ts->irq_lock);
-
-	if (ts->irq_gpio < 0) {
-		TP_LOGE("Invalid IRQ GPIO");
-		ret = -EINVAL;
-		goto exit;
-	}
-
 	if (enable) {
-		if (smx3_get_irq_depth() == 0) {
-			TP_LOGD("Interrupt already enabled");
-			ret = 0;
-			goto exit;
+		if (!ts->irq_enabled) {
+			enable_irq(ts->client->irq);
+			WRITE_ONCE(ts->irq_enabled, true);
+			changed = true;
 		}
-
-		enable_irq(ts->client->irq);
-		TP_LOGD("Interrupt enabled");
-
-		ret = 0;
-		msleep(ENABLE_IRQ_DELAY_MS);
-	} else {
-		if (smx3_get_irq_depth() > 0) {
-			TP_LOGD("Interrupt already disabled");
-			ret = 0;
-			goto exit;
-		}
-
-		if (no_sync) {
+	} else if (ts->irq_enabled) {
+		WRITE_ONCE(ts->irq_enabled, false);
+		if (no_sync)
 			disable_irq_nosync(ts->client->irq);
-			TP_LOGD("Interrupt disabled and no_sync");
-		} else {
+		else
 			disable_irq(ts->client->irq);
-			TP_LOGD("Interrupt disabled");
-		}
-		ret = 0;
+		changed = true;
 	}
-
-exit:
 	mutex_unlock(&ts->irq_lock);
 
-	TP_LOGD("---");
-
-	return ret;
+	if (enable && changed)
+		msleep(ENABLE_IRQ_DELAY_MS);
+	return 0;
 }
 #endif
 
@@ -448,8 +376,32 @@ exit:
 char tp_probe_log[1024];
 int tp_probe_log_index = -1;
 
+void nvt_probe_log_append(const char *func, int line, const char *fmt, ...)
+{
+	char msg[256];
+	va_list args;
+	size_t used;
+
+	if (READ_ONCE(tp_probe_log_index) < 0)
+		return;
+
+	va_start(args, fmt);
+	vscnprintf(msg, sizeof(msg), fmt, args);
+	va_end(args);
+
+	used = min_t(size_t, READ_ONCE(tp_probe_log_index),
+		     sizeof(tp_probe_log) - 1);
+	if (used >= sizeof(tp_probe_log) - 1)
+		return;
+
+	used += scnprintf(tp_probe_log + used, sizeof(tp_probe_log) - used,
+			 "%s %d: %s\n", func, line, msg);
+	WRITE_ONCE(tp_probe_log_index,
+		   min_t(size_t, used, sizeof(tp_probe_log) - 1));
+}
+
 #ifdef TP_DYNAMIC_LOG
-int tp_smx3_dynamic_log_level = TP_LOG_LEVEL_INFO;
+int tp_smx3_dynamic_log_level = TP_LOG_LEVEL_WARRING;
 
 static ssize_t smx3_tp_dynamic_log_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
@@ -482,7 +434,7 @@ static ssize_t smx3_tp_probe_log_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
 
-	return snprintf(buf, 37 + tp_probe_log_index,
+	return scnprintf(buf, PAGE_SIZE,
 		"******start******\n%s*******end*******\n", tp_probe_log);
 }
 
@@ -527,34 +479,20 @@ static ssize_t smx3_stamina_show(struct device *dev,
 static ssize_t smx3_stamina_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	u8 i;
-	int ret, ret_func;
+	u8 value;
+	int ret;
 
-	TP_LOGD("+++");
+	ret = kstrtou8(buf, 0, &value);
+	if (ret)
+		return ret;
+	if (value == 0)
+		ret = nvt_change_scan_rate(false);
+	else if (value == 1)
+		ret = nvt_change_scan_rate(true);
+	else
+		return -EINVAL;
 
-	if (kstrtou8(buf, 0, &i) == 0 && i == 0) {
-		ret_func = nvt_change_scan_rate(false);
-
-		if (ret_func < 0)
-			TP_LOGE("Fail, report rate change 120 HZ");
-		else
-			TP_LOGI("Success, report rate change 120 HZ");
-	} else if (i == 1) {
-		ret_func = nvt_change_scan_rate(true);
-
-		if (ret_func < 0)
-			TP_LOGE("Fail, report rate change 60 HZ");
-		else
-			TP_LOGI("Success, report rate change 60 HZ");
-	} else {
-		TP_LOGI("input wrong command");
-	}
-
-	ret = count;
-
-	TP_LOGD("---");
-
-	return ret;
+	return ret < 0 ? ret : count;
 }
 #endif
 
@@ -568,34 +506,20 @@ static ssize_t smx3_Doze_mode_show(struct device *dev,
 static ssize_t smx3_Doze_mode_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	u8 i;
-	int ret, ret_func;
+	u8 value;
+	int ret;
 
-	TP_LOGD("+++");
+	ret = kstrtou8(buf, 0, &value);
+	if (ret)
+		return ret;
+	if (value == 0)
+		ret = nvt_enter_doze_mode();
+	else if (value == 1)
+		ret = nvt_enter_normal_mode();
+	else
+		return -EINVAL;
 
-	if (kstrtou8(buf, 0, &i) == 0 && i == 0) {
-		ret_func = nvt_enter_doze_mode();
-
-		if (ret_func < 0)
-			TP_LOGE("Fail, enter Doze mode");
-		else
-			TP_LOGI("Success, enter Doze mode");
-	} else if (i == 1) {
-		ret_func = nvt_enter_normal_mode();
-
-		if (ret_func < 0)
-			TP_LOGE("Fail, enter Normal mode");
-		else
-			TP_LOGI("Success, enter Normal mode");
-	} else {
-		TP_LOGI("input wrong command");
-	}
-
-	ret = count;
-
-	TP_LOGD("---");
-
-	return ret;
+	return ret < 0 ? ret : count;
 }
 #endif
 
@@ -609,38 +533,20 @@ static ssize_t smx3_irq_depth_show(struct device *dev,
 static ssize_t smx3_enable_irq_store(struct device *dev,
 	struct device_attribute *attr, const char *buf, size_t count)
 {
-	u8 i;
+	u8 value;
 	int ret;
 
-	TP_LOGD("+++");
-
-	mutex_lock(&ts->lock);
-
-	if (kstrtou8(buf, 0, &i) == 0 && i == 0) {
+	ret = kstrtou8(buf, 0, &value);
+	if (ret)
+		return ret;
+	if (value == 0)
 		ret = smx3_enable_irq(false, false);
-
-		if (ret < 0)
-			TP_LOGE("Fail disable irq");
-		else
-			TP_LOGI("Success disable irq");
-	} else if (i == 1) {
+	else if (value == 1)
 		ret = smx3_enable_irq(true, false);
+	else
+		return -EINVAL;
 
-		if (ret < 0)
-			TP_LOGE("Fail enable irq");
-		else
-			TP_LOGI("Success enable irq");
-	} else {
-		TP_LOGI("input wrong command");
-	}
-
-	mutex_unlock(&ts->lock);
-
-	ret = count;
-
-	TP_LOGD("---");
-
-	return ret;
+	return ret < 0 ? ret : count;
 }
 #endif
 
@@ -648,30 +554,15 @@ static ssize_t smx3_enable_irq_store(struct device *dev,
 static ssize_t smx3_fw_version_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
-	int buf_offset = 0;
-	int ret = 0;
+	int ret;
 
-	TP_LOGD("+++");
-
-	if (mutex_lock_interruptible(&ts->lock))
-		goto exit;
-
-	if (nvt_get_fw_info())
-		goto exit;
-
-
-	ret = snprintf(buf + buf_offset, 16, "0x%02x",
-		ts->fw_ver);
-	if (ret < 0)
-		goto exit;
-
-	buf_offset += ret;
-	ret = buf_offset;
-
-exit:
+	ret = mutex_lock_interruptible(&ts->lock);
+	if (ret)
+		return ret;
+	ret = nvt_get_fw_info();
+	if (!ret)
+		ret = scnprintf(buf, PAGE_SIZE, "0x%02x", ts->fw_ver);
 	mutex_unlock(&ts->lock);
-
-	TP_LOGD("---");
 
 	return ret;
 }
@@ -770,36 +661,42 @@ return:
 *******************************************************/
 int32_t CTP_I2C_READ(struct i2c_client *client, uint16_t address, uint8_t *buf, uint16_t len)
 {
+	struct nvt_ts_data *data = i2c_get_clientdata(client);
 	struct i2c_msg msgs[2];
-	int32_t ret = -1;
-	int32_t retries = 0;
+	int32_t ret;
+	int32_t retries;
 
-	memcpy(ts->xbuf, buf, len);
+	if (!data || !data->xbuf || !buf || len < 2 || len > NVT_XBUF_LEN)
+		return -EINVAL;
 
-	msgs[0].flags = !I2C_M_RD;
-	msgs[0].addr  = address;
-	msgs[0].len   = 1;
-	msgs[0].buf   = &ts->xbuf[0];
+	mutex_lock(&data->xfer_lock);
+	data->xbuf[0] = buf[0];
+
+	msgs[0].flags = 0;
+	msgs[0].addr = address;
+	msgs[0].len = 1;
+	msgs[0].buf = data->xbuf;
 
 	msgs[1].flags = I2C_M_RD;
-	msgs[1].addr  = address;
-	msgs[1].len   = len - 1;
-	msgs[1].buf   = &ts->xbuf[1];
+	msgs[1].addr = address;
+	msgs[1].len = len - 1;
+	msgs[1].buf = data->xbuf + 1;
 
-	while (retries < 5) {
-		ret = i2c_transfer(client->adapter, msgs, 2);
-		if (ret == 2)	break;
-		retries++;
+	for (retries = 0; retries < 5; retries++) {
+		ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+		if (ret == ARRAY_SIZE(msgs)) {
+			memcpy(buf + 1, data->xbuf + 1, len - 1);
+			mutex_unlock(&data->xfer_lock);
+			return ret;
+		}
+		if (ret < 0 && ret != -EAGAIN)
+			break;
+		usleep_range(1000, 1500);
 	}
 
-	if (unlikely(retries == 5)) {
-		TP_LOGE("error at retry %d times, ret=%d", retries - 1, ret);
-		ret = -EIO;
-	}
-
-	memcpy(buf, ts->xbuf, len);
-
-	return ret;
+	mutex_unlock(&data->xfer_lock);
+	TP_LOGE("I2C read failed addr=0x%02x len=%u ret=%d", address, len, ret);
+	return ret < 0 ? ret : -EIO;
 }
 
 /*******************************************************
@@ -811,31 +708,36 @@ return:
 *******************************************************/
 int32_t CTP_I2C_WRITE(struct i2c_client *client, uint16_t address, uint8_t *buf, uint16_t len)
 {
+	struct nvt_ts_data *data = i2c_get_clientdata(client);
 	struct i2c_msg msg;
-	int32_t ret = -1;
-	int32_t retries = 0;
+	int32_t ret;
+	int32_t retries;
 
-	memcpy(ts->xbuf, buf, len);
+	if (!data || !data->xbuf || !buf || !len || len > NVT_XBUF_LEN)
+		return -EINVAL;
 
-	msg.flags = !I2C_M_RD;
-	msg.addr  = address;
-	msg.len   = len;
-	msg.buf   = ts->xbuf;
+	mutex_lock(&data->xfer_lock);
+	memcpy(data->xbuf, buf, len);
 
-	while (retries < 5) {
+	msg.flags = 0;
+	msg.addr = address;
+	msg.len = len;
+	msg.buf = data->xbuf;
+
+	for (retries = 0; retries < 5; retries++) {
 		ret = i2c_transfer(client->adapter, &msg, 1);
-		if (ret == 1)	break;
-		retries++;
+		if (ret == 1) {
+			mutex_unlock(&data->xfer_lock);
+			return ret;
+		}
+		if (ret < 0 && ret != -EAGAIN)
+			break;
+		usleep_range(1000, 1500);
 	}
 
-	if (unlikely(retries == 5)) {
-		TP_LOGE("error at retry %d times, ret=%d", retries - 1, ret);
-		ret = -EIO;
-	}
-
-	memcpy(buf, ts->xbuf, len);
-
-	return ret;
+	mutex_unlock(&data->xfer_lock);
+	TP_LOGE("I2C write failed addr=0x%02x len=%u ret=%d", address, len, ret);
+	return ret < 0 ? ret : -EIO;
 }
 
 
@@ -892,43 +794,35 @@ return:
 *******************************************************/
 int32_t nvt_clear_fw_status(void)
 {
-	uint8_t buf[8] = {0};
-	int32_t i = 0;
-	const int32_t retry = 20;
+	uint8_t buf[3] = { 0 };
+	int ret;
+	int i;
 
-	TP_LOGD("+++");
-
-	for (i = 0; i < retry; i++) {
-		//---set xdata index to EVENT BUF ADDR---
+	for (i = 0; i < 20; i++) {
 		buf[0] = 0xFF;
 		buf[1] = (ts->mmap->EVENT_BUF_ADDR >> 16) & 0xFF;
 		buf[2] = (ts->mmap->EVENT_BUF_ADDR >> 8) & 0xFF;
-		CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+		ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+		if (ret < 0)
+			return ret;
 
-		//---clear fw status---
 		buf[0] = EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE;
 		buf[1] = 0x00;
-		CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 2);
+		ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 2);
+		if (ret < 0)
+			return ret;
 
-		//---read fw status---
 		buf[0] = EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE;
 		buf[1] = 0xFF;
-		CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 2);
-
+		ret = CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 2);
+		if (ret < 0)
+			return ret;
 		if (buf[1] == 0x00)
-			break;
-
+			return 0;
 		msleep(10);
 	}
 
-	if (i >= retry) {
-		TP_LOGE("failed, i=%d, buf[1]=0x%02X", i, buf[1]);
-		return -1;
-	} else {
-		return 0;
-	}
-
-	TP_LOGD("---");
+	return -ETIMEDOUT;
 }
 
 /*******************************************************
@@ -940,38 +834,29 @@ return:
 *******************************************************/
 int32_t nvt_check_fw_status(void)
 {
-	uint8_t buf[8] = {0};
-	int32_t i = 0;
-	const int32_t retry = 50;
+	uint8_t buf[3] = { 0 };
+	int ret;
+	int i;
 
-	TP_LOGD("+++");
-
-	for (i = 0; i < retry; i++) {
-		//---set xdata index to EVENT BUF ADDR---
+	for (i = 0; i < 50; i++) {
 		buf[0] = 0xFF;
 		buf[1] = (ts->mmap->EVENT_BUF_ADDR >> 16) & 0xFF;
 		buf[2] = (ts->mmap->EVENT_BUF_ADDR >> 8) & 0xFF;
-		CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+		ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+		if (ret < 0)
+			return ret;
 
-		//---read fw status---
 		buf[0] = EVENT_MAP_HANDSHAKING_or_SUB_CMD_BYTE;
-		buf[1] = 0x00;
-		CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 2);
-
+		buf[1] = 0;
+		ret = CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 2);
+		if (ret < 0)
+			return ret;
 		if ((buf[1] & 0xF0) == 0xA0)
-			break;
-
+			return 0;
 		msleep(10);
 	}
 
-	if (i >= retry) {
-		TP_LOGE("failed, i=%d, buf[1]=0x%02X", i, buf[1]);
-		TP_LOGD("---");
-		return -1;
-	} else {
-		TP_LOGD("---");
-		return 0;
-	}
+	return -ETIMEDOUT;
 }
 
 /*******************************************************
@@ -983,37 +868,23 @@ return:
 *******************************************************/
 int32_t nvt_check_fw_reset_state(RST_COMPLETE_STATE check_reset_state)
 {
-	uint8_t buf[8] = {0};
-	int32_t ret = 0;
-	int32_t retry = 0;
+	uint8_t buf[6] = { 0 };
+	int ret;
+	int retry;
 
-	TP_LOGD("+++");
-
-	while (1) {
+	for (retry = 0; retry <= 100; retry++) {
 		msleep(10);
-
-		//---read reset state---
 		buf[0] = EVENT_MAP_RESET_COMPLETE;
-		buf[1] = 0x00;
-		CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 6);
-
-		if ((buf[1] >= check_reset_state) && (buf[1] <= RESET_STATE_MAX)) {
-			ret = 0;
-			break;
-		}
-
-		retry++;
-		if(unlikely(retry > 100)) {
-			TP_LOGE("error, 0x%02X, 0x%02X, 0x%02X, 0x%02X, 0x%02X",
-				buf[1], buf[2], buf[3], buf[4], buf[5]);
-			ret = -1;
-			break;
-		}
+		ret = CTP_I2C_READ(ts->client, I2C_FW_Address, buf, sizeof(buf));
+		if (ret < 0)
+			return ret;
+		if (buf[1] >= check_reset_state && buf[1] <= RESET_STATE_MAX)
+			return 0;
 	}
 
-	TP_LOGD("---");
-
-	return ret;
+	TP_LOGE("reset state timeout: %02x %02x %02x %02x %02x",
+		buf[1], buf[2], buf[3], buf[4], buf[5]);
+	return -ETIMEDOUT;
 }
 
 /*******************************************************
@@ -1024,28 +895,27 @@ Description:
 return:
 	Executive outcomes. 0---success. -1---fail.
 *******************************************************/
-int32_t nvt_read_pid(void)
+static int32_t nvt_read_pid(void)
 {
-	uint8_t buf[3] = {0};
-	int32_t ret = 0;
+	uint8_t buf[3] = { 0 };
+	int ret;
 
-	//---set xdata index to EVENT BUF ADDR---
 	buf[0] = 0xFF;
 	buf[1] = (ts->mmap->EVENT_BUF_ADDR >> 16) & 0xFF;
 	buf[2] = (ts->mmap->EVENT_BUF_ADDR >> 8) & 0xFF;
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+	ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+	if (ret < 0)
+		return ret;
 
-	//---read project id---
 	buf[0] = EVENT_MAP_PROJECTID;
-	buf[1] = 0x00;
-	buf[2] = 0x00;
-	CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 3);
+	buf[1] = 0;
+	buf[2] = 0;
+	ret = CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 3);
+	if (ret < 0)
+		return ret;
 
-	ts->nvt_pid = (buf[2] << 8) + buf[1];
-
-	TP_LOGD("PID=%04X", ts->nvt_pid);
-
-	return ret;
+	ts->nvt_pid = (buf[2] << 8) | buf[1];
+	return 0;
 }
 
 /*******************************************************
@@ -1058,59 +928,49 @@ return:
 *******************************************************/
 int32_t nvt_get_fw_info(void)
 {
-	uint8_t buf[64] = {0};
-	uint32_t retry_count = 0;
-	int32_t ret = 0;
+	uint8_t buf[17] = { 0 };
+	int ret = -EIO;
+	int retry;
 
-	TP_LOGI("+++");
+	for (retry = 0; retry < 3; retry++) {
+		buf[0] = 0xFF;
+		buf[1] = (ts->mmap->EVENT_BUF_ADDR >> 16) & 0xFF;
+		buf[2] = (ts->mmap->EVENT_BUF_ADDR >> 8) & 0xFF;
+		ret = CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+		if (ret < 0)
+			continue;
 
-info_retry:
-	//---set xdata index to EVENT BUF ADDR---
-	buf[0] = 0xFF;
-	buf[1] = (ts->mmap->EVENT_BUF_ADDR >> 16) & 0xFF;
-	buf[2] = (ts->mmap->EVENT_BUF_ADDR >> 8) & 0xFF;
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 3);
+		memset(buf, 0, sizeof(buf));
+		buf[0] = EVENT_MAP_FWINFO;
+		ret = CTP_I2C_READ(ts->client, I2C_FW_Address, buf, sizeof(buf));
+		if (ret < 0)
+			continue;
+		if ((uint8_t)(buf[1] + buf[2]) == 0xFF) {
+			ts->fw_ver = buf[1];
+			ts->x_num = buf[3];
+			ts->y_num = buf[4];
+			ts->abs_x_max = (buf[5] << 8) | buf[6];
+			ts->abs_y_max = (buf[7] << 8) | buf[8];
+			ts->max_button_num = buf[11];
+			ret = 0;
+			break;
+		}
+		ret = -EIO;
+		msleep(10);
+	}
 
-	//---read fw info---
-	buf[0] = EVENT_MAP_FWINFO;
-	CTP_I2C_READ(ts->client, I2C_FW_Address, buf, 17);
-	ts->fw_ver = buf[1];
-	ts->x_num = buf[3];
-	ts->y_num = buf[4];
-	ts->abs_x_max = (uint16_t)((buf[5] << 8) | buf[6]);
-	ts->abs_y_max = (uint16_t)((buf[7] << 8) | buf[8]);
-	ts->max_button_num = buf[11];
-
-	//---clear x_num, y_num if fw info is broken---
-	if ((buf[1] + buf[2]) != 0xFF) {
-		TP_LOGE("FW info is broken! fw_ver=0x%02X, ~fw_ver=0x%02X",
-			buf[1], buf[2]);
+	if (ret) {
 		ts->fw_ver = 0;
 		ts->x_num = 16;
 		ts->y_num = 36;
 		ts->abs_x_max = TOUCH_DEFAULT_MAX_WIDTH;
 		ts->abs_y_max = TOUCH_DEFAULT_MAX_HEIGHT;
 		ts->max_button_num = TOUCH_KEY_NUM;
-
-		if(retry_count < 3) {
-			retry_count++;
-			TP_LOGE("retry_count=%d", retry_count);
-			goto info_retry;
-		} else {
-			TP_LOGE("fw_ver=%d, x=%d, y=%d, x_m=%d, y_m=%d, btn=%d",
-				ts->fw_ver, ts->x_num, ts->y_num, ts->abs_x_max,
-				ts->abs_y_max, ts->max_button_num);
-			ret = -1;
-		}
-	} else {
-		ret = 0;
+		TP_LOGE("invalid firmware info; using geometry defaults");
 	}
 
-	//---Get Novatek PID---
-	nvt_read_pid();
-
-	TP_LOGI("---");
-
+	if (nvt_read_pid() < 0)
+		ts->nvt_pid = 0;
 	return ret;
 }
 
@@ -1128,131 +988,55 @@ Description:
 return:
 	Executive outcomes. 2---succeed. -5,-14---failed.
 *******************************************************/
-static ssize_t nvt_flash_read(struct file *file, char __user *buff, size_t count, loff_t *offp)
+static ssize_t nvt_flash_read(struct file *file, char __user *buff,
+			      size_t count, loff_t *offp)
 {
-	uint8_t str[68] = {0};
-	int32_t ret = -1;
-	int32_t retries = 0;
-	int8_t i2c_wr = 0;
+	uint8_t str[68] = { 0 };
+	uint8_t xfer_len;
+	uint8_t addr;
+	bool is_read;
+	int ret;
 
-	TP_LOGD("+++");
-
-	if (count > sizeof(str)) {
-		TP_LOGE("error count=%zu", count);
+	if (!ts || count < 3 || count > sizeof(str))
+		return -EINVAL;
+	if (copy_from_user(str, buff, count))
 		return -EFAULT;
-	}
 
-	if (copy_from_user(str, buff, count)) {
-		TP_LOGE("copy from user error");
-		return -EFAULT;
-	}
+	is_read = !!(str[0] & 0x80);
+	addr = str[0] & 0x7f;
+	xfer_len = str[1];
+	if (xfer_len < 2 || xfer_len > sizeof(str) - 2)
+		return -EINVAL;
+	if (count < (size_t)xfer_len + 2)
+		return -EINVAL;
+
+	/* NVTflash is a controller diagnostic ABI, not a generic I2C proxy. */
+	if (addr != I2C_FW_Address && addr != I2C_HW_Address)
+		return -EPERM;
 
 #if NVT_TOUCH_ESD_PROTECT
-	/*
-	 * stop esd check work to avoid case that 0x77 report righ after here to enable esd check again
-	 * finally lead to trigger esd recovery bootloader reset
-	 */
 	cancel_delayed_work_sync(&nvt_esd_check_work);
 	nvt_esd_check_enable(false);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
+#endif
 
-	i2c_wr = str[0] >> 7;
+	if (mutex_lock_interruptible(&ts->lock))
+		return -ERESTARTSYS;
+	if (is_read)
+		ret = CTP_I2C_READ(ts->client, addr, &str[2], xfer_len);
+	else
+		ret = CTP_I2C_WRITE(ts->client, addr, &str[2], xfer_len);
+	mutex_unlock(&ts->lock);
 
-	if (i2c_wr == 0) {	//I2C write
-		while (retries < 20) {
-			ret = CTP_I2C_WRITE(ts->client, (str[0] & 0x7F), &str[2], str[1]);
-			if (ret == 1)
-				break;
-			else
-				TP_LOGE("error, retries=%d, ret=%d",
-					retries, ret);
+	if (ret != (is_read ? 2 : 1))
+		return ret < 0 ? ret : -EIO;
 
-			retries++;
-		}
-
-		if (unlikely(retries == 20)) {
-			TP_LOGE("error, ret = %d", ret);
-			return -EIO;
-		}
-
-		return ret;
-	} else if (i2c_wr == 1) {	//I2C read
-		while (retries < 20) {
-			ret = CTP_I2C_READ(ts->client, (str[0] & 0x7F), &str[2], str[1]);
-			if (ret == 2)
-				break;
-			else
-				TP_LOGE("error, retries=%d, ret=%d",
-					retries, ret);
-
-			retries++;
-		}
-
-		// copy buff to user if i2c transfer
-		if (retries < 20) {
-			if (copy_to_user(buff, str, count))
-				return -EFAULT;
-		}
-
-		if (unlikely(retries == 20)) {
-			TP_LOGE("error, ret = %d", ret);
-			return -EIO;
-		}
-
-		TP_LOGD("---");
-
-		return ret;
-	} else {
-		TP_LOGE("Call error, str[0]=%d", str[0]);
-		TP_LOGD("---");
+	if (is_read && copy_to_user(buff, str, count))
 		return -EFAULT;
-	}
-}
-
-/*******************************************************
-Description:
-	Novatek touchscreen /proc/NVTflash open function.
-
-return:
-	Executive outcomes. 0---succeed. -12---failed.
-*******************************************************/
-static int32_t nvt_flash_open(struct inode *inode, struct file *file)
-{
-	struct nvt_flash_data *dev;
-
-	dev = kmalloc(sizeof(struct nvt_flash_data), GFP_KERNEL);
-	if (dev == NULL) {
-		TP_LOGE("Failed to allocate memory for nvt flash data");
-		return -ENOMEM;
-	}
-
-	rwlock_init(&dev->lock);
-	file->private_data = dev;
-
-	return 0;
-}
-
-/*******************************************************
-Description:
-	Novatek touchscreen /proc/NVTflash close function.
-
-return:
-	Executive outcomes. 0---succeed.
-*******************************************************/
-static int32_t nvt_flash_close(struct inode *inode, struct file *file)
-{
-	struct nvt_flash_data *dev = file->private_data;
-
-	if (dev)
-		kfree(dev);
-
-	return 0;
+	return ret;
 }
 
 static const struct file_operations nvt_flash_fops = {
 	.owner = THIS_MODULE,
-	.open = nvt_flash_open,
-	.release = nvt_flash_close,
 	.read = nvt_flash_read,
 };
 
@@ -1274,6 +1058,14 @@ static int32_t nvt_flash_proc_init(void)
 	}
 
 	return 0;
+}
+
+void nvt_flash_proc_remove(void)
+{
+	if (NVT_proc_entry) {
+		proc_remove(NVT_proc_entry);
+		NVT_proc_entry = NULL;
+	}
 }
 #endif
 
@@ -1297,8 +1089,6 @@ static int32_t nvt_flash_proc_init(void)
 /* function page definition */
 #define FUNCPAGE_GESTURE         1
 
-static struct wakeup_source *gestrue_wakelock;
-
 /*******************************************************
 Description:
 	Novatek touchscreen wake up gesture key report function.
@@ -1306,7 +1096,7 @@ Description:
 return:
 	n.a.
 *******************************************************/
-void nvt_ts_wakeup_gesture_report(uint8_t gesture_id, uint8_t *data)
+static void nvt_ts_wakeup_gesture_report(uint8_t gesture_id, uint8_t *data)
 {
 	uint32_t keycode = 0;
 	uint8_t func_type = data[2];
@@ -1389,75 +1179,30 @@ void nvt_ts_wakeup_gesture_report(uint8_t gesture_id, uint8_t *data)
 }
 #endif
 
-/*******************************************************
-Description:
-	Novatek touchscreen parse device tree function.
-
-return:
-	n.a.
-*******************************************************/
-#ifdef CONFIG_OF
-static void nvt_parse_dt(struct device *dev)
+/* Acquire GPIOs through the descriptor API.  DTS migration is intentional:
+ * irq-gpios, optional reset-gpios, and optional lcd-id-gpios.
+ */
+static int nvt_gpio_init(struct nvt_ts_data *data)
 {
-	struct device_node *np = dev->of_node;
+	struct device *dev = &data->client->dev;
+
+	data->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
+	if (IS_ERR(data->irq_gpio))
+		return PTR_ERR(data->irq_gpio);
 
 #if NVT_TOUCH_SUPPORT_HW_RST
-	ts->reset_gpio = of_get_named_gpio_flags(np, "novatek,reset-gpio", 0, &ts->reset_flags);
-	TP_LOGI("novatek,reset-gpio=%d", ts->reset_gpio);
-#endif
-	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
-	TP_LOGI("novatek,irq-gpio=%d", ts->irq_gpio);
-
-}
+	data->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(data->reset_gpio))
+		return PTR_ERR(data->reset_gpio);
 #else
-static void nvt_parse_dt(struct device *dev)
-{
-#if NVT_TOUCH_SUPPORT_HW_RST
-	ts->reset_gpio = NVTTOUCH_RST_PIN;
-#endif
-	ts->irq_gpio = NVTTOUCH_INT_PIN;
-}
+	data->reset_gpio = NULL;
 #endif
 
-/*******************************************************
-Description:
-	Novatek touchscreen config and request gpio
+	data->lcd_id_gpio = devm_gpiod_get_optional(dev, "lcd-id", GPIOD_IN);
+	if (IS_ERR(data->lcd_id_gpio))
+		return PTR_ERR(data->lcd_id_gpio);
 
-return:
-	Executive outcomes. 0---succeed. not 0---failed.
-*******************************************************/
-static int nvt_gpio_config(struct nvt_ts_data *ts)
-{
-	int32_t ret = 0;
-
-#if NVT_TOUCH_SUPPORT_HW_RST
-	/* request RST-pin (Output/High) */
-	if (gpio_is_valid(ts->reset_gpio)) {
-		ret = gpio_request_one(ts->reset_gpio, GPIOF_OUT_INIT_HIGH, "NVT-tp-rst");
-		if (ret) {
-			TP_LOGE("Failed to request NVT-tp-rst GPIO");
-			goto err_request_reset_gpio;
-		}
-	}
-#endif
-
-	/* request INT-pin (Input) */
-	if (gpio_is_valid(ts->irq_gpio)) {
-		ret = gpio_request_one(ts->irq_gpio, GPIOF_IN, "NVT-int");
-		if (ret) {
-			TP_LOGE("Failed to request NVT-int GPIO");
-			goto err_request_irq_gpio;
-		}
-	}
-
-	return ret;
-
-err_request_irq_gpio:
-#if NVT_TOUCH_SUPPORT_HW_RST
-	gpio_free(ts->reset_gpio);
-err_request_reset_gpio:
-#endif
-	return ret;
+	return 0;
 }
 
 #if NVT_TOUCH_ESD_PROTECT
@@ -1522,8 +1267,9 @@ Description:
 return:
 	n.a.
 *******************************************************/
-static void nvt_ts_work_func(struct work_struct *work)
+static irqreturn_t nvt_ts_irq_thread(int32_t irq, void *dev_id)
 {
+	struct nvt_ts_data *ts = dev_id;
 	int32_t ret = -1;
 	uint8_t point_data[POINT_DATA_LEN + 1] = {0};
 	uint32_t position = 0;
@@ -1538,6 +1284,11 @@ static void nvt_ts_work_func(struct work_struct *work)
 	int32_t i = 0;
 	int32_t finger_cnt = 0;
 
+#if WAKEUP_GESTURE
+	if (!READ_ONCE(ts->awake) && device_may_wakeup(&ts->client->dev))
+		pm_wakeup_event(&ts->client->dev, 5000);
+#endif
+
 	mutex_lock(&ts->lock);
 
 	ret = CTP_I2C_READ(ts->client, I2C_FW_Address, point_data, POINT_DATA_LEN + 1);
@@ -1545,13 +1296,7 @@ static void nvt_ts_work_func(struct work_struct *work)
 		TP_LOGE("CTP_I2C_READ failed.(%d)", ret);
 		goto XFER_ERROR;
 	}
-/*
-	//--- dump I2C buf ---
-	for (i = 0; i < 10; i++) {
-		printk("%02X %02X %02X %02X %02X %02X  ", point_data[1+i*6], point_data[2+i*6], point_data[3+i*6], point_data[4+i*6], point_data[5+i*6], point_data[6+i*6]);
-	}
-	printk("\n");
-*/
+
 
 #if NVT_TOUCH_ESD_PROTECT
 	if (nvt_fw_recovery(point_data)) {
@@ -1561,12 +1306,11 @@ static void nvt_ts_work_func(struct work_struct *work)
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 
 #if WAKEUP_GESTURE
-	if (bTouchIsAwake == 0) {
+	if (ts->awake == 0) {
 		input_id = (uint8_t)(point_data[1] >> 3);
 		nvt_ts_wakeup_gesture_report(input_id, point_data);
-		enable_irq(ts->client->irq);
 		mutex_unlock(&ts->lock);
-		return;
+		return IRQ_HANDLED;
 	}
 #endif
 
@@ -1585,8 +1329,6 @@ static void nvt_ts_work_func(struct work_struct *work)
 #endif /* #if NVT_TOUCH_ESD_PROTECT */
 			input_x = (uint32_t)(point_data[position + 1] << 4) + (uint32_t) (point_data[position + 3] >> 4);
 			input_y = (uint32_t)(point_data[position + 2] << 4) + (uint32_t) (point_data[position + 3] & 0x0F);
-			if ((input_x < 0) || (input_y < 0))
-				continue;
 			if ((input_x > ts->abs_x_max) || (input_y > ts->abs_y_max))
 				continue;
 			input_w = (uint32_t)(point_data[position + 4]);
@@ -1622,11 +1364,6 @@ static void nvt_ts_work_func(struct work_struct *work)
 #else /* MT_PROTOCOL_B */
 			input_mt_sync(ts->input_dev);
 #endif /* MT_PROTOCOL_B */
-			TP_LOGT("Finger %d: x = %d, y = %d, wx = %d, p = %d",
-					i, input_x, input_y, input_w, input_p);
-
-			last_input_x = input_x;
-			last_input_y = input_y;
 
 			finger_cnt++;
 		}
@@ -1646,12 +1383,6 @@ static void nvt_ts_work_func(struct work_struct *work)
 	input_report_key(ts->input_dev, BTN_TOUCH, (finger_cnt > 0));
 #endif
 
-	if (finger_cnt == 0) {
-		TP_LOGI("Number of fingers to process = %d (%d, %d)",
-			finger_cnt, last_input_x, last_input_y);
-	} else {
-		TP_LOGT("Number of fingers to process = %d", finger_cnt);
-	}
 #else /* MT_PROTOCOL_B */
 	if (finger_cnt == 0) {
 #if !TP_DISABLE_BTN
@@ -1680,30 +1411,7 @@ static void nvt_ts_work_func(struct work_struct *work)
 	input_sync(ts->input_dev);
 
 XFER_ERROR:
-	enable_irq(ts->client->irq);
-
 	mutex_unlock(&ts->lock);
-}
-
-/*******************************************************
-Description:
-	External interrupt service routine.
-
-return:
-	irq execute status.
-*******************************************************/
-static irqreturn_t nvt_ts_irq_handler(int32_t irq, void *dev_id)
-{
-	disable_irq_nosync(ts->client->irq);
-
-#if WAKEUP_GESTURE
-	if (bTouchIsAwake == 0) {
-		__pm_wakeup_event(gestrue_wakelock, msecs_to_jiffies(5000));
-	}
-#endif
-
-	queue_work(nvt_wq, &ts->nvt_work);
-
 	return IRQ_HANDLED;
 }
 
@@ -1871,434 +1579,401 @@ out:
 /*******************************************************
 Description:
 	Novatek touchscreen driver probe function.
-
-return:
-	Executive outcomes. 0---succeed. negative---failed
 *******************************************************/
-static int32_t nvt_ts_probe(struct i2c_client *client, const struct i2c_device_id *id)
+static int32_t nvt_ts_probe(struct i2c_client *client,
+			    const struct i2c_device_id *id)
 {
-	int32_t ret = 0;
+	struct nvt_ts_data *data;
+	const char *smx3_hw_id = "Unknown";
+	unsigned int attr_count = 0;
+	bool flash_proc_ready __maybe_unused = false;
+	bool extra_proc_ready __maybe_unused = false;
+	bool mp_proc_ready __maybe_unused = false;
+	bool fb_registered = false;
+	bool wakeup;
+	int ret;
 #if ((TOUCH_KEY_NUM > 0) || WAKEUP_GESTURE)
-	int32_t retry = 0;
+	int retry;
 #endif
-	char *smx3_hw_id = "Unknown";
-	unsigned int attr_count, attr_num;
 
-	tp_probe_log_index = 0;
-
-	TP_LOGI("probe start");
+	smx3_probe_log_proc_remove();
+	memset(tp_probe_log, 0, sizeof(tp_probe_log));
+	WRITE_ONCE(tp_probe_log_index, 0);
 	TP_LOGP("probe start");
 
-	ts = kmalloc(sizeof(struct nvt_ts_data), GFP_KERNEL);
-	if (ts == NULL) {
-		TP_LOGE("failed to allocated memory for nvt ts data");
-		TP_LOGP("failed to allocated nvt_ts_data");
+	data = devm_kzalloc(&client->dev, sizeof(*data), GFP_KERNEL);
+	if (!data)
 		return -ENOMEM;
-	} else {
-		TP_LOGP("allocated nvt_ts_data ok");
-	}
 
-	ts->xbuf = kmalloc(1025, GFP_KERNEL);
-	if (ts == NULL) {
-		TP_LOGE("failed to allocated memory for nvt ts xbuf");
-		TP_LOGP("failed to allocated nvt_ts_xbuf");
+	data->xbuf = devm_kmalloc(&client->dev, NVT_XBUF_LEN, GFP_KERNEL);
+	if (!data->xbuf)
 		return -ENOMEM;
-	} else {
-		TP_LOGP("allocated nvt_ts_xbuf ok");
-	}
 
-	ts->client = client;
-	i2c_set_clientdata(client, ts);
+	data->client = client;
+	mutex_init(&data->lock);
+	mutex_init(&data->xfer_lock);
+#if NVT_IRQ_CONTROL
+	mutex_init(&data->irq_lock);
+#endif
+	i2c_set_clientdata(client, data);
+	ts = data;
 
-	//---parse dts---
-	nvt_parse_dt(&client->dev);
-
-	//---request and config GPIOs---
-	ret = nvt_gpio_config(ts);
+	ret = nvt_gpio_init(data);
 	if (ret) {
-		TP_LOGE("gpio config error!");
-		TP_LOGP("gpio config error");
-		goto err_gpio_config_failed;
-	} else {
-		TP_LOGP("gpio config ok");
+		TP_LOGP("GPIO acquisition failed: %d", ret);
+		goto err_clear_client;
 	}
 
-	//---check i2c func.---
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
-		TP_LOGE("i2c_check_functionality failed. (no I2C_FUNC_I2C)");
-		TP_LOGP("i2c check func failed");
-		ret = -ENODEV;
-		goto err_check_functionality_failed;
-	} else {
-		TP_LOGP("i2c check func ok");
+		ret = -EOPNOTSUPP;
+		TP_LOGP("adapter lacks I2C_FUNC_I2C");
+		goto err_clear_client;
 	}
 
-	// need 10ms delay after POR(power on reset)
+	/* Give the controller time to finish POR before bootloader traffic. */
 	msleep(10);
-
-	//---check chip version trim---
 	ret = nvt_ts_check_chip_ver_trim();
 	if (ret) {
-		TP_LOGE("chip couldn't identified");
-		TP_LOGP("chip couldn't identified");
-		ret = -EINVAL;
-		goto err_chipvertrim_failed;
-	} else {
-		TP_LOGP("This is NVT chip");
+		ret = -ENODEV;
+		TP_LOGP("chip identification failed");
+		goto err_clear_client;
 	}
 
-	mutex_init(&ts->lock);
-#if NVT_IRQ_CONTROL
-	mutex_init(&ts->irq_lock);
-#endif
-	mutex_lock(&ts->lock);
+	mutex_lock(&data->lock);
 	nvt_bootloader_reset();
-	nvt_check_fw_reset_state(RESET_STATE_INIT);
-	nvt_get_fw_info();
-	mutex_unlock(&ts->lock);
+	(void)nvt_check_fw_reset_state(RESET_STATE_INIT);
+	(void)nvt_get_fw_info();
+	mutex_unlock(&data->lock);
 
-	/*---For SMx3 use start---*/
-	TP_LOGI("ts->nvt_pid = 0x%04X", ts->nvt_pid);
-	TP_LOGP("ts->nvt_pid = 0x%04X", ts->nvt_pid);
+	TP_LOGP("nvt_pid=0x%04X", data->nvt_pid);
 #if TP_CHECK_HWID
-	/* Get hw id */
 	smx3_hw_id = get_cei_project_id();
-#endif /* #if TP_CHECK_HWID */
+	if (!smx3_hw_id || !*smx3_hw_id)
+		smx3_hw_id = "Unknown";
+#endif
 
-	/* Get GPIO LCD ID */
-	ts->lcd_id = gpio_get_value(TP_READ_LCDID_PIN);
-
-	ts->tp_source = TP_SOURCE_UNKNOWN;
+	if (data->lcd_id_gpio) {
+		ret = gpiod_get_value_cansleep(data->lcd_id_gpio);
+		data->lcd_id = ret < 0 ? -1 : ret;
+	} else {
+		data->lcd_id = -1;
+	}
+	data->tp_source = TP_SOURCE_UNKNOWN;
 
 #if NVT_PROJECT_INFO_READ
-	mutex_lock(&ts->lock);
-
+	mutex_lock(&data->lock);
 #if NVT_TOUCH_ESD_PROTECT
 	nvt_esd_check_enable(false);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
-
-	/* Get external flash id (project info) */
-	nvt_read_project_info();
-	mutex_unlock(&ts->lock);
-
-	/* get tp_source */
-	ts->tp_source = smx3_check_project_info();
-#endif /* #if NVT_PROJECT_INFO_READ */
-
-	if (strncmp(smx3_hw_id, "BY3", 3) == 0) {
-		ts->mb_hw_id = 0x01;
-	} else if (strncmp(smx3_hw_id, "AY3", 3) == 0) {
-		ts->mb_hw_id = 0x02;
-	} else {
-		TP_LOGE("Unknown hw id %s, set hw_id = 0xFF",
-			smx3_hw_id);
-		TP_LOGP("Unknown hw id %s, set hw_id = 0xFF",
-			smx3_hw_id);
-		ts->mb_hw_id = 0xFF;
-	}
-
-	TP_LOGI("mb_hw_id = 0x%02X (%s), lcd_id = %d, source = %s (0x%02X)",
-		ts->mb_hw_id, smx3_hw_id,
-		ts->lcd_id, smx3_tp_source_to_text(), ts->tp_source);
-
-	TP_LOGP("mb_hw_id = 0x%02X (%s), lcd_id = %d, source = %s (0x%02X)",
-		ts->mb_hw_id, smx3_hw_id,
-		ts->lcd_id, smx3_tp_source_to_text(), ts->tp_source);
-	/*---For SMx3 use end---*/
-
-	//---create workqueue---
-	nvt_wq = create_workqueue("nvt_wq");
-	if (!nvt_wq) {
-		TP_LOGE("nvt_wq create workqueue failed");
-		TP_LOGP("create nvt touch wq failed");
-		ret = -ENOMEM;
-		goto err_create_nvt_wq_failed;
-	} else {
-		TP_LOGP("create nvt touch wq ok");
-	}
-	INIT_WORK(&ts->nvt_work, nvt_ts_work_func);
-
-
-	//---allocate input device---
-	ts->input_dev = input_allocate_device();
-	if (ts->input_dev == NULL) {
-		TP_LOGE("allocate input device failed");
-		TP_LOGP("allocate input_dev failed");
-		ret = -ENOMEM;
-		goto err_input_dev_alloc_failed;
-	} else {
-		TP_LOGP("allocate input_dev ok");
-	}
-
-	ts->max_touch_num = TOUCH_MAX_FINGER_NUM;
-
-#if TOUCH_KEY_NUM > 0
-	ts->max_button_num = TOUCH_KEY_NUM;
+#endif
+	(void)nvt_read_project_info();
+	mutex_unlock(&data->lock);
+	data->tp_source = smx3_check_project_info();
 #endif
 
-	ts->int_trigger_type = INT_TRIGGER_TYPE;
+	if (!strncmp(smx3_hw_id, "BY3", 3))
+		data->mb_hw_id = 0x01;
+	else if (!strncmp(smx3_hw_id, "AY3", 3))
+		data->mb_hw_id = 0x02;
+	else
+		data->mb_hw_id = 0xFF;
 
+	TP_LOGP("mb_hw_id=0x%02X (%s), lcd_id=%d, source=%s (0x%02X)",
+		data->mb_hw_id, smx3_hw_id, data->lcd_id,
+		smx3_tp_source_to_text(), data->tp_source);
 
-	//---set input device info.---
-	ts->input_dev->evbit[0] = BIT_MASK(EV_SYN) | BIT_MASK(EV_KEY) | BIT_MASK(EV_ABS) ;
+	data->input_dev = input_allocate_device();
+	if (!data->input_dev) {
+		ret = -ENOMEM;
+		goto err_clear_client;
+	}
+
+	data->max_touch_num = TOUCH_MAX_FINGER_NUM;
+#if TOUCH_KEY_NUM > 0
+	data->max_button_num = TOUCH_KEY_NUM;
+#endif
+	data->int_trigger_type = INT_TRIGGER_TYPE;
+
+	__set_bit(EV_SYN, data->input_dev->evbit);
+	__set_bit(EV_KEY, data->input_dev->evbit);
+	__set_bit(EV_ABS, data->input_dev->evbit);
+	__set_bit(INPUT_PROP_DIRECT, data->input_dev->propbit);
 #if !TP_DISABLE_BTN
-	ts->input_dev->keybit[BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH);
+	__set_bit(BTN_TOUCH, data->input_dev->keybit);
 #endif
-	ts->input_dev->propbit[0] = BIT(INPUT_PROP_DIRECT);
 
 #if MT_PROTOCOL_B
-	input_mt_init_slots(ts->input_dev, ts->max_touch_num, 0);
+	ret = input_mt_init_slots(data->input_dev, data->max_touch_num,
+				  INPUT_MT_DIRECT);
+	if (ret)
+		goto err_input_free;
 #endif
-
-	input_set_abs_params(ts->input_dev, ABS_MT_PRESSURE, 0, TOUCH_FORCE_NUM, 0, 0);    //pressure = TOUCH_FORCE_NUM
-
+	input_set_abs_params(data->input_dev, ABS_MT_PRESSURE,
+			     0, TOUCH_FORCE_NUM, 0, 0);
 #if TOUCH_MAX_FINGER_NUM > 1
-	input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);    //area = 255
-
-	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X, 0, ts->abs_x_max, 0, 0);
-	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, 0, ts->abs_y_max, 0, 0);
-#if MT_PROTOCOL_B
-	// no need to set ABS_MT_TRACKING_ID, input_mt_init_slots() already set it
-#else
-	input_set_abs_params(ts->input_dev, ABS_MT_TRACKING_ID, 0, ts->max_touch_num, 0, 0);
-#endif //MT_PROTOCOL_B
-#endif //TOUCH_MAX_FINGER_NUM > 1
-
+	input_set_abs_params(data->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
+	input_set_abs_params(data->input_dev, ABS_MT_POSITION_X,
+			     0, data->abs_x_max, 0, 0);
+	input_set_abs_params(data->input_dev, ABS_MT_POSITION_Y,
+			     0, data->abs_y_max, 0, 0);
+#if !MT_PROTOCOL_B
+	input_set_abs_params(data->input_dev, ABS_MT_TRACKING_ID,
+			     0, data->max_touch_num, 0, 0);
+#endif
+#endif
 #if TOUCH_KEY_NUM > 0
-	for (retry = 0; retry < ts->max_button_num; retry++) {
-		input_set_capability(ts->input_dev, EV_KEY, touch_key_array[retry]);
-	}
+	for (retry = 0; retry < data->max_button_num; retry++)
+		input_set_capability(data->input_dev, EV_KEY, touch_key_array[retry]);
 #endif
-
 #if WAKEUP_GESTURE
-	for (retry = 0; retry < (sizeof(gesture_key_array) / sizeof(gesture_key_array[0])); retry++) {
-		input_set_capability(ts->input_dev, EV_KEY, gesture_key_array[retry]);
-	}
-	gestrue_wakelock = wakeup_source_register(NULL, "poll-wake-lock");
+	for (retry = 0; retry < ARRAY_SIZE(gesture_key_array); retry++)
+		input_set_capability(data->input_dev, EV_KEY, gesture_key_array[retry]);
 #endif
 
-	sprintf(ts->phys, "input/ts");
-	ts->input_dev->name = NVT_TS_NAME;
-	ts->input_dev->phys = ts->phys;
-	ts->input_dev->id.bustype = BUS_I2C;
+	strscpy(data->phys, "input/ts", sizeof(data->phys));
+	data->input_dev->name = NVT_TS_NAME;
+	data->input_dev->phys = data->phys;
+	data->input_dev->id.bustype = BUS_I2C;
+	data->input_dev->dev.parent = &client->dev;
+	input_set_drvdata(data->input_dev, data);
 
-	//---register input device---
-	ret = input_register_device(ts->input_dev);
-	if (ret) {
-		TP_LOGE("register input device (%s) failed. ret=%d",
-			ts->input_dev->name, ret);
-		TP_LOGP("register input_dev failed. ret=%d", ret);
-		goto err_input_register_device_failed;
-	} else {
-		TP_LOGP("register input_dev ok");
+	ret = input_register_device(data->input_dev);
+	if (ret)
+		goto err_input_free;
+	data->input_registered = true;
+
+	client->irq = gpiod_to_irq(data->irq_gpio);
+	if (client->irq < 0) {
+		ret = client->irq;
+		goto err_input_unregister;
 	}
 
-	//---set int-pin & request irq---
-	client->irq = gpio_to_irq(ts->irq_gpio);
-	if (client->irq) {
-		TP_LOGD("int_trigger_type=%d", ts->int_trigger_type);
-		TP_LOGP("int_trigger_type=%d", ts->int_trigger_type);
+	ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
+					 nvt_ts_irq_thread,
+					 data->int_trigger_type | IRQF_ONESHOT,
+					 client->name, data);
+	if (ret)
+		goto err_input_unregister;
+	data->irq_requested = true;
+	data->irq_enabled = true;
+	(void)smx3_enable_irq(false, false);
 
-#if WAKEUP_GESTURE
-		ret = request_irq(client->irq, nvt_ts_irq_handler, ts->int_trigger_type | IRQF_NO_SUSPEND, client->name, ts);
-#else
-		ret = request_irq(client->irq, nvt_ts_irq_handler, ts->int_trigger_type, client->name, ts);
-#endif
-		if (ret != 0) {
-			TP_LOGE("request irq failed. ret=%d", ret);
-			TP_LOGP("request irq failed. ret=%d", ret);
-			goto err_int_request_failed;
-		} else {
-			disable_irq(client->irq);
-			TP_LOGI("request irq %d succeed", client->irq);
-			TP_LOGP("request irq %d succeed", client->irq);
-		}
-	}
+	wakeup = of_property_read_bool(client->dev.of_node, "wakeup-source");
+	ret = device_init_wakeup(&client->dev, wakeup);
+	if (ret)
+		goto err_irq_disable;
 
 #if BOOT_UPDATE_FIRMWARE
-	ts->sw_fw_ver = 0xFF;
-	nvt_fwu_wq = create_singlethread_workqueue("nvt_fwu_wq");
-	if (!nvt_fwu_wq) {
-		TP_LOGE("nvt_fwu_wq create workqueue failed");
-		TP_LOGP("create nvt FW upgrade wq failed");
+	data->sw_fw_ver = 0xFF;
+	INIT_WORK(&data->nvt_fwu_work, Boot_Update_Firmware);
+	data->fwu_wq = alloc_ordered_workqueue("nvt_fwu_wq", WQ_MEM_RECLAIM);
+	if (!data->fwu_wq) {
 		ret = -ENOMEM;
-		goto err_create_nvt_fwu_wq_failed;
-	} else {
-		TP_LOGP("create nvt FW upgrade upgrade wq ok");
+		goto err_runtime;
 	}
-	INIT_WORK(&ts->nvt_fwu_work, Boot_Update_Firmware);
-	// please make sure boot update start after display reset(RESX) sequence
-	queue_work(nvt_fwu_wq, &ts->nvt_fwu_work);
+	queue_work(data->fwu_wq, &data->nvt_fwu_work);
 #endif
 
 #if NVT_TOUCH_ESD_PROTECT
 	INIT_DELAYED_WORK(&nvt_esd_check_work, nvt_esd_check_func);
-	nvt_esd_check_wq = create_workqueue("nvt_esd_check_wq");
+	nvt_esd_check_wq = alloc_ordered_workqueue("nvt_esd_check_wq",
+						   WQ_MEM_RECLAIM);
+	if (!nvt_esd_check_wq) {
+		ret = -ENOMEM;
+		goto err_runtime;
+	}
 	queue_delayed_work(nvt_esd_check_wq, &nvt_esd_check_work,
-			msecs_to_jiffies(NVT_TOUCH_ESD_CHECK_PERIOD));
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
+			   msecs_to_jiffies(NVT_TOUCH_ESD_CHECK_PERIOD));
+#endif
 
-	//---set device node---
 #if NVT_TOUCH_PROC
 	ret = nvt_flash_proc_init();
-	if (ret != 0) {
-		TP_LOGE("nvt flash proc init failed. ret=%d", ret);
-		TP_LOGP("create nvt flash proc node failed. ret=%d", ret);
-		goto err_init_NVT_ts;
-	} else {
-		TP_LOGP("create nvt flash proc node ok");
-	}
+	if (ret)
+		goto err_runtime;
+	flash_proc_ready = true;
 #endif
-
 #if NVT_TOUCH_EXT_PROC
 	ret = nvt_extra_proc_init();
-	if (ret != 0) {
-		TP_LOGE("nvt extra proc init failed. ret=%d", ret);
-		TP_LOGP("create nvt extra proc node failed. ret=%d", ret);
-		goto err_init_NVT_ts;
-	} else {
-		TP_LOGP("create nvt extra proc node ok");
-	}
+	if (ret)
+		goto err_runtime;
+	extra_proc_ready = true;
 #endif
-
 #if NVT_TOUCH_MP
 	ret = nvt_mp_proc_init();
-	if (ret != 0) {
-		TP_LOGE("nvt mp proc init failed. ret=%d", ret);
-		TP_LOGP("create nvt mp proc node failed. ret=%d", ret);
-		goto err_init_NVT_ts;
-	} else {
-		TP_LOGP("create nvt mp proc node ok");
-	}
+	if (ret)
+		goto err_runtime;
+	mp_proc_ready = true;
 #endif
 
 #if defined(CONFIG_FB)
-	ts->fb_notif.notifier_call = fb_notifier_callback;
-	ret = fb_register_client(&ts->fb_notif);
-	if(ret) {
-		TP_LOGE("register fb_notifier failed. ret=%d", ret);
-		TP_LOGP("register fb_notifier failed. ret=%d", ret);
-		goto err_register_fb_notif_failed;
-	} else {
-		TP_LOGP("register fb_notifier ok");
-	}
+	data->fb_notif.notifier_call = fb_notifier_callback;
+	ret = fb_register_client(&data->fb_notif);
+	if (ret)
+		goto err_runtime;
+	fb_registered = true;
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
-	ts->early_suspend.level = EARLY_SUSPEND_LEVEL_BLANK_SCREEN + 1;
-	ts->early_suspend.suspend = nvt_ts_early_suspend;
-	ts->early_suspend.resume = nvt_ts_late_resume;
-	ret = register_early_suspend(&ts->early_suspend);
-	if(ret) {
-		TP_LOGE("register early suspend failed. ret=%d", ret);
-		goto err_register_early_suspend_failed;
-	}
+	data->early_suspend.level = EARLY_SUSPEND_LEVEL_BLANK_SCREEN + 1;
+	data->early_suspend.suspend = nvt_ts_early_suspend;
+	data->early_suspend.resume = nvt_ts_late_resume;
+	register_early_suspend(&data->early_suspend);
 #endif
 
-	/*---For SMx3 use start---*/
-	/* create sysfs node for touch driver */
-	attr_num = ARRAY_SIZE(attrs);
-	for (attr_count = 0; attr_count < attr_num; attr_count++) {
-		ret = sysfs_create_file(&ts->input_dev->dev.kobj,
-				&attrs[attr_count].attr);
-		if (ret < 0) {
-			TP_LOGE("Failed to create sysfs attributes");
-			TP_LOGP("Failed to create sysfs attributes");
-			attr_num = attr_count;
+	for (attr_count = 0; attr_count < ARRAY_SIZE(attrs); attr_count++) {
+		ret = sysfs_create_file(&data->input_dev->dev.kobj,
+					&attrs[attr_count].attr);
+		if (ret)
 			goto err_sysfs;
+	}
+	data->sysfs_created = true;
+
+	data->touchscreen_link = kobject_create_and_add("touchscreen", NULL);
+	if (data->touchscreen_link) {
+		ret = sysfs_create_link(data->touchscreen_link,
+					&data->input_dev->dev.kobj,
+					"link_input_dev");
+		if (ret) {
+			kobject_put(data->touchscreen_link);
+			data->touchscreen_link = NULL;
 		}
 	}
 
-	TP_LOGP("create sysfs attributes ok");
-
-	/* create sysfs link to input dev */
-	ts->touchscreen_link = kobject_create_and_add("touchscreen", NULL);
-	if (ts->touchscreen_link != NULL) {
-		ret = sysfs_create_link(ts->touchscreen_link,
-				&ts->input_dev->dev.kobj,
-				"link_input_dev");
-		if (ret < 0) {
-			TP_LOGE("Failed to create sysfs link for input_dev");
-			TP_LOGP("Failed to create sysfs link for input_dev");
-		} else {
-			TP_LOGP("create sysfs link for input_dev ok");
-		}
-	}
-	/*---For SMx3 use end---*/
-
-	bTouchIsAwake = 1;
-	TP_LOGI("probe end : success");
-	TP_LOGP("probe end : success");
-
-	enable_irq(client->irq);
-
+	WRITE_ONCE(data->awake, true);
+	(void)smx3_enable_irq(true, false);
+	TP_LOGP("probe success");
+	dev_info(&client->dev,
+		 "Novatek touchscreen ready, irq=%d fw=0x%02x pid=0x%04x\n",
+		 client->irq, data->fw_ver, data->nvt_pid);
 	return 0;
 
 err_sysfs:
-	for (attr_count = 0; attr_count < attr_num; attr_count++) {
-		sysfs_remove_file(&ts->input_dev->dev.kobj,
-				&attrs[attr_count].attr);
-	}
+	while (attr_count--)
+		sysfs_remove_file(&data->input_dev->dev.kobj,
+				  &attrs[attr_count].attr);
 #if defined(CONFIG_FB)
-err_register_fb_notif_failed:
+	if (fb_registered)
+		fb_unregister_client(&data->fb_notif);
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
-err_register_early_suspend_failed:
+	unregister_early_suspend(&data->early_suspend);
 #endif
-#if (NVT_TOUCH_PROC || NVT_TOUCH_EXT_PROC || NVT_TOUCH_MP)
-err_init_NVT_ts:
+err_runtime:
+#if NVT_TOUCH_MP
+	if (mp_proc_ready)
+		nvt_mp_proc_remove();
 #endif
-	free_irq(client->irq, ts);
+#if NVT_TOUCH_EXT_PROC
+	if (extra_proc_ready)
+		nvt_extra_proc_remove();
+#endif
+#if NVT_TOUCH_PROC
+	if (flash_proc_ready)
+		nvt_flash_proc_remove();
+#endif
+#if NVT_TOUCH_ESD_PROTECT
+	if (nvt_esd_check_wq) {
+		cancel_delayed_work_sync(&nvt_esd_check_work);
+		destroy_workqueue(nvt_esd_check_wq);
+		nvt_esd_check_wq = NULL;
+	}
+#endif
 #if BOOT_UPDATE_FIRMWARE
-err_create_nvt_fwu_wq_failed:
+	if (data->fwu_wq) {
+		cancel_work_sync(&data->nvt_fwu_work);
+		destroy_workqueue(data->fwu_wq);
+		data->fwu_wq = NULL;
+	}
 #endif
-err_int_request_failed:
-err_input_register_device_failed:
-	input_free_device(ts->input_dev);
-err_input_dev_alloc_failed:
-err_create_nvt_wq_failed:
-	mutex_destroy(&ts->lock);
-err_chipvertrim_failed:
-err_check_functionality_failed:
-	gpio_free(ts->irq_gpio);
-err_gpio_config_failed:
+	device_init_wakeup(&client->dev, false);
+err_irq_disable:
+	if (data->irq_requested)
+		(void)smx3_enable_irq(false, false);
+err_input_unregister:
+	if (data->input_registered) {
+		input_unregister_device(data->input_dev);
+		data->input_dev = NULL;
+		data->input_registered = false;
+	}
+err_input_free:
+	if (data->input_dev)
+		input_free_device(data->input_dev);
+err_clear_client:
 	i2c_set_clientdata(client, NULL);
-	kfree(ts->xbuf);
-	kfree(ts);
-
-	TP_LOGI("probe end : failed");
-	TP_LOGP("probe end : failed");
-
-	smx3_probe_log_proc_init();
-
+	if (ts == data)
+		ts = NULL;
+	TP_LOGP("probe failed: %d", ret);
+	(void)smx3_probe_log_proc_init();
 	return ret;
 }
 
 /*******************************************************
 Description:
 	Novatek touchscreen driver release function.
-
-return:
-	Executive outcomes. 0---succeed.
 *******************************************************/
 static int32_t nvt_ts_remove(struct i2c_client *client)
 {
-	//struct nvt_ts_data *ts = i2c_get_clientdata(client);
+	struct nvt_ts_data *data = i2c_get_clientdata(client);
+	unsigned int i;
+
+	if (!data)
+		return 0;
 
 #if defined(CONFIG_FB)
-	if (fb_unregister_client(&ts->fb_notif))
-		TP_LOGE("Error occurred while unregistering fb_notifier.");
+	fb_unregister_client(&data->fb_notif);
 #elif defined(CONFIG_HAS_EARLYSUSPEND)
-	unregister_early_suspend(&ts->early_suspend);
+	unregister_early_suspend(&data->early_suspend);
 #endif
 
-	mutex_destroy(&ts->lock);
+	WRITE_ONCE(data->awake, false);
+	if (data->irq_requested)
+		(void)smx3_enable_irq(false, false);
 
-	TP_LOGI("Removing driver...");
+#if BOOT_UPDATE_FIRMWARE
+	if (data->fwu_wq) {
+		cancel_work_sync(&data->nvt_fwu_work);
+		destroy_workqueue(data->fwu_wq);
+		data->fwu_wq = NULL;
+	}
+#endif
+#if NVT_TOUCH_ESD_PROTECT
+	if (nvt_esd_check_wq) {
+		cancel_delayed_work_sync(&nvt_esd_check_work);
+		destroy_workqueue(nvt_esd_check_wq);
+		nvt_esd_check_wq = NULL;
+	}
+#endif
 
-	free_irq(client->irq, ts);
-	input_unregister_device(ts->input_dev);
+	if (data->touchscreen_link) {
+		sysfs_remove_link(data->touchscreen_link, "link_input_dev");
+		kobject_put(data->touchscreen_link);
+		data->touchscreen_link = NULL;
+	}
+	if (data->sysfs_created) {
+		for (i = 0; i < ARRAY_SIZE(attrs); i++)
+			sysfs_remove_file(&data->input_dev->dev.kobj,
+					  &attrs[i].attr);
+		data->sysfs_created = false;
+	}
+
+#if NVT_TOUCH_MP
+	nvt_mp_proc_remove();
+#endif
+#if NVT_TOUCH_EXT_PROC
+	nvt_extra_proc_remove();
+#endif
+#if NVT_TOUCH_PROC
+	nvt_flash_proc_remove();
+#endif
+	smx3_probe_log_proc_remove();
+
+	device_init_wakeup(&client->dev, false);
+
+	if (data->input_registered) {
+		input_unregister_device(data->input_dev);
+		data->input_dev = NULL;
+		data->input_registered = false;
+	}
+
 	i2c_set_clientdata(client, NULL);
-	kfree(ts->xbuf);
-	kfree(ts);
-
+	if (ts == data)
+		ts = NULL;
 	return 0;
 }
 
@@ -2311,76 +1986,83 @@ return:
 *******************************************************/
 static int32_t nvt_ts_suspend(struct device *dev)
 {
-	uint8_t buf[4] = {0};
+	struct nvt_ts_data *data = dev_get_drvdata(dev);
+	u8 buf[2] = { EVENT_MAP_HOST_CMD, 0 };
+	int ret;
 #if MT_PROTOCOL_B
-	uint32_t i = 0;
+	u32 i;
 #endif
 
-	if (!bTouchIsAwake) {
-		TP_LOGW("Touch is already suspend");
+	if (!data)
+		return -ENODEV;
+	if (!READ_ONCE(data->awake))
 		return 0;
-	}
 
-	mutex_lock(&ts->lock);
-
-	TP_LOGI("+++");
-
-	bTouchIsAwake = 0;
+#if !WAKEUP_GESTURE
+	/* Synchronize the threaded IRQ before taking data->lock. */
+	ret = smx3_enable_irq(false, false);
+	if (ret)
+		return ret;
+#endif
 
 #if NVT_TOUCH_ESD_PROTECT
 	cancel_delayed_work_sync(&nvt_esd_check_work);
 	nvt_esd_check_enable(false);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
-
-#if WAKEUP_GESTURE
-	//---write i2c command to enter "wakeup gesture mode"---
-	buf[0] = EVENT_MAP_HOST_CMD;
-	buf[1] = 0x13;
-#if 0 // Do not set 0xFF first, ToDo
-	buf[2] = 0xFF;
-	buf[3] = 0xFF;
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 4);
-#else
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 2);
 #endif
 
-	enable_irq_wake(ts->client->irq);
-
-	TP_LOGD("Enabled touch wakeup gesture");
-
-#else // WAKEUP_GESTURE
-	disable_irq(ts->client->irq);
-
-	//---write i2c command to enter "deep sleep mode"---
-	buf[0] = EVENT_MAP_HOST_CMD;
+	mutex_lock(&data->lock);
+#if WAKEUP_GESTURE
+	buf[1] = 0x13;
+#else
 	buf[1] = 0x11;
-	CTP_I2C_WRITE(ts->client, I2C_FW_Address, buf, 2);
-#endif // WAKEUP_GESTURE
+#endif
+	ret = CTP_I2C_WRITE(data->client, I2C_FW_Address, buf, sizeof(buf));
+	if (ret < 0)
+		goto out_unlock_restore;
 
-	/* release all touches */
+	WRITE_ONCE(data->awake, false);
+
+#if WAKEUP_GESTURE
+	if (device_may_wakeup(dev) && !data->irq_wake_enabled) {
+		ret = enable_irq_wake(data->client->irq);
+		if (ret) {
+			dev_warn(dev, "failed to enable IRQ wake: %d\n", ret);
+			WRITE_ONCE(data->awake, true);
+			goto out_unlock_restore;
+		}
+		data->irq_wake_enabled = true;
+	}
+#endif
+
 #if MT_PROTOCOL_B
-	for (i = 0; i < ts->max_touch_num; i++) {
-		input_mt_slot(ts->input_dev, i);
-		input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0);
-		input_report_abs(ts->input_dev, ABS_MT_PRESSURE, 0);
-		input_mt_report_slot_state(ts->input_dev, MT_TOOL_FINGER, 0);
+	for (i = 0; i < data->max_touch_num; i++) {
+		input_mt_slot(data->input_dev, i);
+		input_report_abs(data->input_dev, ABS_MT_TOUCH_MAJOR, 0);
+		input_report_abs(data->input_dev, ABS_MT_PRESSURE, 0);
+		input_mt_report_slot_state(data->input_dev, MT_TOOL_FINGER, false);
 	}
 #endif
 #if !TP_DISABLE_BTN
-	input_report_key(ts->input_dev, BTN_TOUCH, 0);
+	input_report_key(data->input_dev, BTN_TOUCH, 0);
 #endif
 #if !MT_PROTOCOL_B
-	input_mt_sync(ts->input_dev);
+	input_mt_sync(data->input_dev);
 #endif
-	input_sync(ts->input_dev);
-
-	msleep(50);
-
-	mutex_unlock(&ts->lock);
-
-	TP_LOGI("---");
-
+	input_sync(data->input_dev);
+	mutex_unlock(&data->lock);
 	return 0;
+
+out_unlock_restore:
+	mutex_unlock(&data->lock);
+#if !WAKEUP_GESTURE
+	(void)smx3_enable_irq(true, false);
+#endif
+#if NVT_TOUCH_ESD_PROTECT
+	if (nvt_esd_check_wq)
+		queue_delayed_work(nvt_esd_check_wq, &nvt_esd_check_work,
+				   msecs_to_jiffies(NVT_TOUCH_ESD_CHECK_PERIOD));
+#endif
+	return ret;
 }
 
 /*******************************************************
@@ -2392,41 +2074,54 @@ return:
 *******************************************************/
 static int32_t nvt_ts_resume(struct device *dev)
 {
-	if (bTouchIsAwake) {
-		TP_LOGW("Touch is already resume");
+	struct nvt_ts_data *data = dev_get_drvdata(dev);
+	int ret;
+
+	if (!data)
+		return -ENODEV;
+	if (READ_ONCE(data->awake))
 		return 0;
-	}
 
-	mutex_lock(&ts->lock);
-
-	TP_LOGI("+++");
-
-	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
+	mutex_lock(&data->lock);
 #if NVT_TOUCH_SUPPORT_HW_RST
-	gpio_set_value(ts->reset_gpio, 1);
+	if (data->reset_gpio)
+		gpiod_set_value_cansleep(data->reset_gpio, 1);
 #endif
 	nvt_bootloader_reset();
-	nvt_check_fw_reset_state(RESET_STATE_REK);
+	ret = nvt_check_fw_reset_state(RESET_STATE_REK);
+	if (!ret)
+		WRITE_ONCE(data->awake, true);
+
+#if WAKEUP_GESTURE
+	if (!ret && data->irq_wake_enabled) {
+		int wake_ret = disable_irq_wake(data->client->irq);
+
+		if (wake_ret)
+			dev_warn(dev, "failed to disable IRQ wake: %d\n", wake_ret);
+		else
+			data->irq_wake_enabled = false;
+	}
+#endif
+	mutex_unlock(&data->lock);
+
+	if (ret)
+		return ret;
 
 #if !WAKEUP_GESTURE
-	enable_irq(ts->client->irq);
+	ret = smx3_enable_irq(true, false);
+	if (ret) {
+		WRITE_ONCE(data->awake, false);
+		return ret;
+	}
 #endif
-
 #if NVT_TOUCH_ESD_PROTECT
-	queue_delayed_work(nvt_esd_check_wq, &nvt_esd_check_work,
-			msecs_to_jiffies(NVT_TOUCH_ESD_CHECK_PERIOD));
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
-
-	bTouchIsAwake = 1;
-
-	mutex_unlock(&ts->lock);
-
-	TP_LOGI("irq depth : %d", smx3_get_irq_depth());
-	TP_LOGI("---");
+	if (nvt_esd_check_wq)
+		queue_delayed_work(nvt_esd_check_wq, &nvt_esd_check_work,
+				   msecs_to_jiffies(NVT_TOUCH_ESD_CHECK_PERIOD));
+#endif
 
 	return 0;
 }
-
 
 #if defined(CONFIG_FB)
 static int fb_notifier_callback(struct notifier_block *self, unsigned long event, void *data)
@@ -2460,7 +2155,7 @@ return:
 *******************************************************/
 static void nvt_ts_early_suspend(struct early_suspend *h)
 {
-	nvt_ts_suspend(ts->client, PMSG_SUSPEND);
+	nvt_ts_suspend(&ts->client->dev);
 }
 
 /*******************************************************
@@ -2472,16 +2167,14 @@ return:
 *******************************************************/
 static void nvt_ts_late_resume(struct early_suspend *h)
 {
-	nvt_ts_resume(ts->client);
+	nvt_ts_resume(&ts->client->dev);
 }
 #endif
 
-#if 0
 static const struct dev_pm_ops nvt_ts_dev_pm_ops = {
 	.suspend = nvt_ts_suspend,
-	.resume  = nvt_ts_resume,
+	.resume = nvt_ts_resume,
 };
-#endif
 
 static const struct i2c_device_id nvt_ts_id[] = {
 	{ NVT_I2C_NAME, 0 },
@@ -2511,10 +2204,8 @@ static struct i2c_driver nvt_i2c_driver = {
 	.driver = {
 		.name	= NVT_I2C_NAME,
 		.owner	= THIS_MODULE,
-#if 0
-#ifdef CONFIG_PM
+#ifdef CONFIG_PM_SLEEP
 		.pm = &nvt_ts_dev_pm_ops,
-#endif
 #endif
 #ifdef CONFIG_OF
 		.of_match_table = nvt_match_table,
@@ -2557,19 +2248,7 @@ return:
 static void __exit nvt_driver_exit(void)
 {
 	i2c_del_driver(&nvt_i2c_driver);
-
-	if (nvt_wq)
-		destroy_workqueue(nvt_wq);
-
-#if BOOT_UPDATE_FIRMWARE
-	if (nvt_fwu_wq)
-		destroy_workqueue(nvt_fwu_wq);
-#endif
-
-#if NVT_TOUCH_ESD_PROTECT
-	if (nvt_esd_check_wq)
-		destroy_workqueue(nvt_esd_check_wq);
-#endif /* #if NVT_TOUCH_ESD_PROTECT */
+	smx3_probe_log_proc_remove();
 }
 
 //late_initcall(nvt_driver_init);

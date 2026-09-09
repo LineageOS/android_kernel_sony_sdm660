@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copyright (C) 2010 - 2017 Novatek, Inc.
  *
@@ -20,12 +21,15 @@
 #include <linux/seq_file.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
-#include <asm/uaccess.h>
 
 #include "nt36xxx.h"
+
+/* Sony factory/diagnostic companions are single-controller interfaces. */
+#define ts (nvt_get_primary())
 #include "nt36xxx_mp_ctrlram.h"
 
 #if NVT_TOUCH_MP
+void nvt_mp_proc_remove(void);
 
 #define NORMAL_MODE 0x00
 #define TEST_MODE_1 0x21
@@ -40,11 +44,8 @@
 #define FW_CC_CSV_FILE "/sdcard/FWCCTest.csv"
 #define NOISE_TEST_CSV_FILE "/sdcard/NoiseTest.csv"
 
-#define nvt_mp_seq_printf(m, fmt, args...) do {	\
-	seq_printf(m, fmt, ##args);	\
-	if (!nvt_mp_test_result_printed)	\
-		printk(fmt, ##args);	\
-} while (0)
+#define nvt_mp_seq_printf(m, fmt, args...) \
+	seq_printf(m, fmt, ##args)
 
 static uint8_t *RecordResult_Short = NULL;
 static uint8_t *RecordResult_Short_Diff = NULL;
@@ -85,10 +86,6 @@ static int32_t *RawData_FW_CC_Q = NULL;
 static struct proc_dir_entry *NVT_proc_selftest_entry = NULL;
 static int8_t nvt_mp_test_result_printed = 0;
 
-extern void nvt_change_mode(uint8_t mode);
-extern uint8_t nvt_get_fw_pipe(void);
-extern void nvt_read_mdata(uint32_t xdata_addr, uint32_t xdata_btn_addr);
-extern void nvt_get_mdata(int32_t *buf, uint8_t *m_x_num, uint8_t *m_y_num);
 int32_t nvt_mp_parse_dt(struct device_node *root, const char *node_compatible);
 
 /*---For SMx3 t2 pre-test start---*/
@@ -383,134 +380,85 @@ static void nvt_print_criteria(void)
 }
 #endif /* #if PRINT_DT_CRITERIA */
 
-uint32_t file_offset = -1;
+static u32 file_offset;
 static int32_t nvt_save_rawdata_to_csv(int32_t *rawdata, uint8_t *result,
 	bool isPass, uint8_t x_ch, uint8_t y_ch, const char *file_path,
 	uint32_t offset)
 {
-	int32_t x = 0;
-	int32_t y = 0;
-	int32_t iArrayIndex = 0;
-	struct file *fp = NULL;
-	char *fbufp = NULL;
-	mm_segment_t org_fs;
-	int32_t write_ret = 0;
-	uint32_t output_len = 0;
-	loff_t pos = 0;
+	const size_t buf_size = 16 * 1024;
+	struct file *fp;
+	char *fbufp;
+	loff_t pos = offset;
+	size_t used = 0;
+	ssize_t written;
+	int x, y;
 #if TOUCH_KEY_NUM > 0
-	int32_t k = 0;
-	int32_t keydata_output_offset = 0;
-#endif /* #if TOUCH_KEY_NUM > 0 */
-	uint32_t raw_array_size = (y_ch * x_ch * 7 + y_ch * 2);
-	uint32_t f_pos = 0;
+	int k;
+#endif
+	int flags = O_WRONLY | O_CREAT;
 
-	TP_LOGD("+++");
-	fbufp = kzalloc(4096 * 4, GFP_KERNEL);
-	if (!fbufp) {
-		TP_LOGE("kzalloc for fbufp failed!");
+	if (!rawdata || !result || !file_path || !x_ch || !y_ch)
+		return -EINVAL;
+
+	fbufp = kzalloc(buf_size, GFP_KERNEL);
+	if (!fbufp)
 		return -ENOMEM;
-	}
 
-	/* save test info to csv file */
+#define CSV_APPEND(_fmt, ...) do { \
+	if (used >= buf_size) { \
+		kfree(fbufp); \
+		return -EOVERFLOW; \
+	} \
+	used += scnprintf(fbufp + used, buf_size - used, _fmt, ##__VA_ARGS__); \
+} while (0)
+
 	if (offset == 0) {
-		/* result */
-		snprintf(fbufp, 14, "Result, %s\r\n", isPass ? "Pass" : "Fail");
-		f_pos += 14;
-		/* project fw info. */
-		snprintf(fbufp + f_pos, 14, "FW VER, 0x%02x\r\n", ts->fw_ver);
-		f_pos += 14;
-		snprintf(fbufp + f_pos, 17, "NVT PID, 0x%04x\r\n", ts->nvt_pid);
-		f_pos += 17;
+		CSV_APPEND("Result, %s\r\n", isPass ? "Pass" : "Fail");
+		CSV_APPEND("FW VER, 0x%02x\r\n", ts->fw_ver);
+		CSV_APPEND("NVT PID, 0x%04x\r\n", ts->nvt_pid);
+		flags |= O_TRUNC;
 	}
 
-	/* record result */
-	snprintf(fbufp + f_pos, 17, "\r\nRecord Result\r\n");
-	f_pos += 17;
+	CSV_APPEND("\r\nRecord Result\r\n");
 	for (y = 0; y < y_ch; y++) {
-		for (x = 0; x < x_ch; x++) {
-			iArrayIndex = y * x_ch + x;
-			/* pr_debug("%5d, ", result[iArrayIndex]); */
-			snprintf(fbufp + f_pos + iArrayIndex * 7 + y * 2, 7,
-				"%5d, ", result[iArrayIndex]);
-		}
-		/* pr_debug("\n"); */
-		snprintf(fbufp + f_pos + (iArrayIndex + 1) * 7 + y * 2, 2,
-			"\r\n");
+		for (x = 0; x < x_ch; x++)
+			CSV_APPEND("%5d, ", result[y * x_ch + x]);
+		CSV_APPEND("\r\n");
 	}
-	f_pos += (raw_array_size + 2);
 
-	/* rawdata */
-	snprintf(fbufp + f_pos, 11, "\r\nRawdata\r\n");
-	f_pos += 11;
+	CSV_APPEND("\r\nRawdata\r\n");
 	for (y = 0; y < y_ch; y++) {
-		for (x = 0; x < x_ch; x++) {
-			iArrayIndex = y * x_ch + x;
-			/* pr_debug("%5d, ", rawdata[iArrayIndex]); */
-			snprintf(fbufp + f_pos + iArrayIndex * 7 + y * 2, 7,
-				"%5d, ", rawdata[iArrayIndex]);
-		}
-		/* pr_debug("\n"); */
-		snprintf(fbufp + f_pos + (iArrayIndex + 1) * 7 + y * 2, 2,
-			"\r\n");
+		for (x = 0; x < x_ch; x++)
+			CSV_APPEND("%5d, ", rawdata[y * x_ch + x]);
+		CSV_APPEND("\r\n");
 	}
-	f_pos += (raw_array_size + 2);
-
 #if TOUCH_KEY_NUM > 0
-	for (k = 0; k < Key_Channel; k++) {
-		iArrayIndex = y_ch * x_ch + k;
-		/* pr_debug("%5d, ", rawdata[iArrayIndex]); */
-		snprintf(fbufp + f_pos + k * 7, 5, "%5d, ",
-			rawdata[iArrayIndex]);
-	}
-	/* pr_debug("\n"); */
-	snprintf(fbufp + f_pos + Key_Channel * 7, 2, "\r\n");
-#endif /* #if TOUCH_KEY_NUM > 0 */
+	for (k = 0; k < Key_Channel; k++)
+		CSV_APPEND("%5d, ", rawdata[y_ch * x_ch + k]);
+	CSV_APPEND("\r\n");
+#endif
 
-	org_fs = get_fs();
-	set_fs(KERNEL_DS);
-	fp = filp_open(file_path, O_RDWR | O_CREAT, 0644);
-	if (fp == NULL || IS_ERR(fp)) {
-		TP_LOGE("open %s failed", file_path);
-		set_fs(org_fs);
-		if (fbufp) {
-			kfree(fbufp);
-			fbufp = NULL;
-		}
-		return -1;
-	}
+#undef CSV_APPEND
 
-	output_len = f_pos + Key_Channel * 7 + 2;
-	/*  backup file offset for next result page (if need) */
-	file_offset = output_len;
-
-	pos = offset;
-	write_ret = vfs_write(fp, (char __user *)fbufp, output_len, &pos);
-	if (write_ret <= 0) {
-		TP_LOGE("write %s failed", file_path);
-		set_fs(org_fs);
-		if (fp) {
-			filp_close(fp, NULL);
-			fp = NULL;
-		}
-		if (fbufp) {
-			kfree(fbufp);
-			fbufp = NULL;
-		}
-		return -1;
-	}
-
-	set_fs(org_fs);
-	if (fp) {
-		filp_close(fp, NULL);
-		fp = NULL;
-	}
-	if (fbufp) {
+	fp = filp_open(file_path, flags, 0644);
+	if (IS_ERR(fp)) {
+		int ret = PTR_ERR(fp);
+		TP_LOGE("open %s failed: %d", file_path, ret);
 		kfree(fbufp);
-		fbufp = NULL;
+		return ret;
 	}
 
-	TP_LOGD("---");
+	written = kernel_write(fp, fbufp, used, &pos);
+	filp_close(fp, NULL);
+	kfree(fbufp);
+	if (written < 0) {
+		TP_LOGE("write %s failed: %zd", file_path, written);
+		return written;
+	}
+	if (written != used)
+		return -EIO;
 
+	file_offset = (u32)pos;
 	return 0;
 }
 
@@ -1141,7 +1089,7 @@ static int32_t RawDataTest_SinglePoint_Sub(int32_t rawdata[],
 	if (nvt_save_rawdata_to_csv(
 		rawdata, RecordResult, isPass,
 		X_Channel, Y_Channel, file_path, offset) < 0) {
-		NVT_ERR("save rawdata to CSV file failed\n");
+		TP_LOGE("save rawdata to CSV file failed");
 		return -EAGAIN;
 	}
 
@@ -1159,7 +1107,7 @@ Description:
 return:
 	n.a.
 *******************************************************/
-void print_selftest_result(struct seq_file *m, int32_t TestResult, uint8_t RecordResult[], int32_t rawdata[], uint8_t x_len, uint8_t y_len)
+static void print_selftest_result(struct seq_file *m, int32_t TestResult, uint8_t RecordResult[], int32_t rawdata[], uint8_t x_len, uint8_t y_len)
 {
 	int32_t i = 0;
 	int32_t j = 0;
@@ -1772,7 +1720,7 @@ static int32_t nvt_selftest_open(struct inode *inode, struct file *file)
  *To reduce memory use, SMx3 add this function to
  *release memory for non-use array
  *******************************************************/
-int nvt_selftest_release(struct inode *inode, struct file *file)
+static int nvt_selftest_release(struct inode *inode, struct file *file)
 {
 	smx3_mp_buffer_free();
 	return seq_release(inode, file);
@@ -2089,12 +2037,26 @@ int32_t nvt_mp_proc_init(void)
 		proc_create("nvt_selftest", 0444, NULL, &nvt_selftest_fops);
 	if (NVT_proc_selftest_entry == NULL) {
 		TP_LOGE("create /proc/nvt_selftest Failed!");
-		ret = -1;
+		ret = -ENOMEM;
 	} else {
 		TP_LOGI("create /proc/nvt_selftest Succeeded!");
 	}
 
+	if (ret)
+		nvt_mp_proc_remove();
 	return ret;
+}
+
+void nvt_mp_proc_remove(void)
+{
+	if (NVT_proc_selftest_entry) {
+		proc_remove(NVT_proc_selftest_entry);
+		NVT_proc_selftest_entry = NULL;
+	}
+	if (NVT_proc_preselftest_entry) {
+		proc_remove(NVT_proc_preselftest_entry);
+		NVT_proc_preselftest_entry = NULL;
+	}
 }
 
 #endif /* #if NVT_TOUCH_MP */

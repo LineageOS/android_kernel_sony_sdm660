@@ -1,7 +1,70 @@
 config TOUCHSCREEN_NT36672
-	tristate "NT36672 i2c touchscreen driver"
-	depends on I2C
+	tristate "Novatek NT36xxx/NT36672 touchscreen"
+	depends on I2C && INPUT && OF && GPIOLIB
+	depends on CEI_HARDWARE_ID
+	select INPUT_MT
 	default n
 	help
-	  Say Y here if you have Novatek touch panel.
+	  Novatek NT36xxx-family touchscreen used by Sony SMx3/Ganges devices.
+	  This version uses descriptor GPIOs, a threaded IRQ, bounded I2C
+	  transfers, managed IRQ/GPIO lifetime, system PM hooks and quiet runtime
+	  logging while retaining the Sony userspace interfaces selected below.
+
 	  If unsure, say N.
+
+if TOUCHSCREEN_NT36672
+
+config TOUCHSCREEN_NT36672_RAW_PROC
+	bool "Legacy /proc/NVTflash raw diagnostic interface"
+	default y
+	help
+	  Keep Sony/Novatek's legacy NVTflash factory interface.  The rewritten
+	  implementation validates transaction lengths, serializes access and
+	  restricts transfers to the touchscreen controller addresses.  Disable
+	  this on production builds if no factory or service tooling needs it.
+
+config TOUCHSCREEN_NT36672_EXT_PROC
+	bool "Novatek diagnostic proc interfaces"
+	default y
+	help
+	  Keep firmware-version, baseline, raw, diff, project-info and Sony
+	  diagnostic proc nodes used by service/factory tooling.
+
+config TOUCHSCREEN_NT36672_MP_TEST
+	bool "Novatek MP/self-test interfaces"
+	depends on TOUCHSCREEN_NT36672_EXT_PROC
+	default y
+	help
+	  Keep the manufacturing self-test implementation and its proc nodes.
+	  It is not needed for normal touchscreen operation.
+
+config TOUCHSCREEN_NT36672_BOOT_UPDATE
+	bool "Boot-time touchscreen firmware verification/update"
+	select FW_LOADER
+	default y
+	help
+	  Verify the external firmware image during probe and update the controller
+	  only when required, preserving the original Sony firmware-file ABI.
+
+config TOUCHSCREEN_NT36672_WAKE_GESTURE
+	bool "Touchscreen wake gestures"
+	default n
+	help
+	  Enable the vendor wake-gesture protocol.  The original Sony SMx3 source
+	  shipped this disabled, so leave it off unless the board/userspace uses it.
+
+config TOUCHSCREEN_NT36672_ESD_PROTECT
+	bool "Periodic Novatek ESD recovery"
+	default n
+	help
+	  Enable the vendor delayed ESD recovery worker.  The original source
+	  shipped this disabled.
+
+config TOUCHSCREEN_NT36672_HW_RESET
+	bool "Use a dedicated touchscreen reset GPIO"
+	default n
+	help
+	  Request reset-gpios and use it during reset/resume.  The original SMx3
+	  board configuration did not expose a host-controlled reset pin.
+
+endif

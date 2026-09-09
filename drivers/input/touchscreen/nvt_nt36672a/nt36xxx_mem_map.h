@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Copyright (C) 2010 - 2017 Novatek, Inc.
  *
@@ -42,6 +43,7 @@ struct nvt_ts_mem_map {
 	uint32_t RW_FLASH_DATA_ADDR;
 };
 
+#ifdef NVT_DEFINE_MEMORY_MAPS
 static const struct nvt_ts_mem_map NT36672A_memory_map = {
 	.EVENT_BUF_ADDR           = 0x21C00,
 	.RAW_PIPE0_ADDR           = 0x20000,
@@ -206,3 +208,4 @@ static const struct nvt_ts_trim_id_table trim_id_table[] = {
 	{.id = {0xFF, 0xFF, 0xFF, 0x76, 0x66, 0x03}, .mask = {0, 0, 0, 1, 1, 1},
 		.mmap = &NT36676F_memory_map, .carrier_system = 0}
 };
+#endif /* NVT_DEFINE_MEMORY_MAPS */

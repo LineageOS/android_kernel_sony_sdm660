@@ -10,6 +10,8 @@
  * GNU General Public License for more details.
  */
 
+#include <dt-bindings/gpio/gpio.h>
+
 &i2c_1 {
 	status = "okay";
 
@@ -21,8 +23,8 @@
 		/* vdd-supply = <&pm8994_lvs2>;    //VDDIO */
 		/* avdd-supply = <&pm8994_l22>;    //VDD */
 
-		/* novatek,reset-gpio = <&tlmm 53 0x00>; */
-		novatek,irq-gpio = <&tlmm 45 0x2002>;
+		irq-gpios = <&tlmm 45 GPIO_ACTIVE_LOW>;
+		lcd-id-gpios = <&tlmm 55 GPIO_ACTIVE_HIGH>;
 
 		/* MP */
 		novatek,mp-support-dt;
