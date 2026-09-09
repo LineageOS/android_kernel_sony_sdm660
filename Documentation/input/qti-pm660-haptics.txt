@@ -1,0 +1,444 @@
+PM660 input haptics bring-up and testing
+========================================
+
+This driver exposes the Qualcomm PM660 haptics block as a Linux input
+force-feedback device named "qti-haptics".  That name is intentional: the QTI
+Android vibrator HAL looks for an input device with the force-feedback
+capabilities it expects, then uploads FF_CONSTANT or FF_PERIODIC/FF_CUSTOM
+effects through /dev/input/eventX.
+
+The PM660 hardware predates some of the assumptions made by newer Qualcomm
+haptics implementations.  In particular, an ERM board which worked with
+leds-qpnp-haptics may not behave correctly when every short pulse or prebaked
+effect is moved to the internal waveform buffer.  The driver therefore keeps
+both paths available and lets the device tree choose the policy.
+
+Direct ERM mode
+---------------
+
+Direct mode selects the VMAX source (HAP_SEL source 0) and controls pulse
+length in software.  It is useful for old ERM designs because it closely
+matches the old QPNP driver's direct playback path.
+
+A direct multi-pulse effect is an alternating list of ON and OFF times.  The
+driver turns PLAY/module off between pulses, observes the configured idle
+guard, waits the requested quiet gap and starts the next pulse.  This avoids
+depending on the PM660 waveform-buffer behavior just to produce a double
+click.
+
+Fixed VMAX is a separate policy.  Some ERMs do not start reliably if Android
+amplitude scaling lowers the drive voltage too far.  For those boards the
+driver can keep VMAX fixed and express LIGHT/MEDIUM/STRONG as different ON
+lengths instead.
+
+The Sony test board used for this driver needs direct ERM, fixed 3000 mV,
+HAP_EN_CTL3=0xff and a four-play-period shutdown guard.  Those are board
+results, not universal PM660 requirements.
+
+What a healthy Sony direct start looks like
+-------------------------------------------
+
+During the Sony bring-up, a working direct pulse produced this state:
+
+        STATUS1=82[busy=1 sc=0]
+        INT_RT=04
+        EN1=80
+        EN2=03
+        EN3=ff
+        ARES=04
+        CFG1=01
+        CFG2=01
+        SEL=00
+        VMAX=34
+        ILIM=01
+        SCDBC=01
+        RATE=35/05
+        PLAY=00
+
+Two details are easy to misread:
+
+1. PLAY reading back as 00 does not mean playback failed.  On this PM660 it
+   behaves like a command/self-clearing bit.  The old driver also read PLAY=00
+   while the motor was physically running.
+
+2. STATUS1 busy=1 and INT_RT=04 were present on the working legacy driver as
+   well.  They are not, by themselves, evidence of a fault.
+
+For a different board, compare register state with its own known-working
+legacy driver before changing values at random.
+
+Basic bring-up
+--------------
+
+First confirm that the input device registered:
+
+        adb shell 'cat /sys/class/input/input*/name'
+
+One entry should be:
+
+        qti-haptics
+
+The kernel log should also contain a line similar to:
+
+        PM660 haptics ready (ERM, 3000 mV, 800 mA)
+
+If the QTI HAL is in use, logcat should report that it found qti-haptics at a
+/dev/input/eventX node.
+
+Test raw ERM spin-up before tuning effects
+------------------------------------------
+
+An ERM has mechanical inertia.  A pulse can be electrically correct yet too
+short for the eccentric mass to produce a noticeable kick.  Find that board's
+useful range before tuning CLICK/TICK/POP.
+
+For example:
+
+        adb shell 'cmd vibrator_manager synced -f oneshot 20'
+        adb shell 'cmd vibrator_manager synced -f oneshot 30'
+        adb shell 'cmd vibrator_manager synced -f oneshot 50'
+        adb shell 'cmd vibrator_manager synced -f oneshot 80'
+        adb shell 'cmd vibrator_manager synced -f oneshot 90'
+        adb shell 'cmd vibrator_manager synced -f oneshot 120'
+
+On the Sony ERM used during development, 80--90 ms at 3000 mV felt comparable
+to the old 4.4 driver.  TICK and POP were initially around 13 ms and were
+nearly imperceptible even though PM660 accepted the play command.  This is why
+mechanical testing matters in addition to register traces.
+
+Test Android's basic prebaked effects
+-------------------------------------
+
+The six basic Android Effect IDs used by the QTI HAL are:
+
+        0  CLICK
+        1  DOUBLE_CLICK
+        2  TICK
+        3  THUD
+        4  POP
+        5  HEAVY_CLICK
+
+Test them one at a time:
+
+        adb shell 'cmd vibrator_manager synced -f prebaked 0'
+        adb shell 'cmd vibrator_manager synced -f prebaked 1'
+        adb shell 'cmd vibrator_manager synced -f prebaked 2'
+        adb shell 'cmd vibrator_manager synced -f prebaked 3'
+        adb shell 'cmd vibrator_manager synced -f prebaked 4'
+        adb shell 'cmd vibrator_manager synced -f prebaked 5'
+
+Or run the set from an adb shell:
+
+        for id in 0 1 2 3 4 5; do
+                echo "=== effect $id ==="
+                cmd vibrator_manager synced -f prebaked $id
+                sleep 1
+        done
+
+For direct mode, the important result is the physical shape:
+
+        CLICK        one clean hit
+        DOUBLE_CLICK two distinguishable hits
+        TICK         short but clearly detectable
+        THUD         longer/deeper than CLICK
+        POP          detectable but not as heavy as HEAVY_CLICK
+        HEAVY_CLICK  the strongest/longest basic hit
+
+If DOUBLE_CLICK feels like one buzz, increase the OFF value in
+qcom,erm-direct-pattern-ms.  Do not necessarily increase both ON pulses.
+
+Useful logging
+--------------
+
+A practical filtered log is:
+
+        adb root
+        adb logcat -b all | grep -iE \
+          'pm660-haptics|Vibrator perform effect|ERM effect|ERM phase|short circuit|sequence transition'
+
+For a direct multi-pulse effect the kernel should show every phase.  With the
+Sony profile, DOUBLE_CLICK looks like:
+
+        ERM effect id=1 ... phases=3
+        ERM phase 1/3: ON 70000 us
+        ERM phase 2/3: OFF 80000 us
+        ERM phase 3/3: ON 70000 us
+
+The total duration returned to the HAL includes the direct shutdown guard for
+internal ON-to-OFF transitions.  That prevents userspace from timing out and
+stopping the second pulse early.
+
+Testing LIGHT, MEDIUM and STRONG
+--------------------------------
+
+Do not assume the vibrator_manager prebaked shell command reflects the current
+touch-intensity setting.  During this bring-up those shell requests continued
+to arrive at the driver as MEDIUM even after the setting was changed.
+
+Check what Android stores and what VibratorManager believes first:
+
+        settings --user 0 get system haptic_feedback_intensity
+        dumpsys vibrator_manager | grep -iE 'VibrationIntensities|TOUCH'
+
+The common setting values are 1, 2 and 3.  To change them for a test:
+
+        settings --user 0 put system haptic_feedback_intensity 1
+        settings --user 0 put system haptic_feedback_intensity 2
+        settings --user 0 put system haptic_feedback_intensity 3
+
+Then trigger a real SystemUI touch haptic after each change (navigation,
+launcher/UI action, or another normal touch-feedback source) and watch the
+kernel log.
+
+The QTI HAL magnitudes seen during this bring-up were:
+
+        LIGHT   16383  (0x3fff)
+        MEDIUM  24575  (0x5fff)
+        STRONG  32767  (0x7fff)
+
+For example, after Android reported TOUCH=HIGH, real SystemUI CLICK requests
+reached the driver with magnitude 32767.  That is a better verification of
+strength propagation than repeatedly issuing the shell prebaked command.
+
+With qcom,erm-strength-duration-percent = <65 100 140>, only direct ON times
+are scaled.  A 90 ms CLICK therefore becomes approximately 59 ms, 90 ms or
+126 ms for LIGHT, MEDIUM and STRONG.  The drive voltage stays fixed when
+qcom,erm-vmax-mode = "fixed".
+
+Stress replacement and cancellation
+-----------------------------------
+
+Rapidly replacing an effect is useful for finding stale timers or a sequence
+which continues after userspace has already requested another vibration.
+For example:
+
+        adb shell '
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+                cmd vibrator_manager synced -f -B prebaked 1
+                sleep 0.08
+        done
+        sleep 2
+        '
+
+After the loop, the motor must be stopped.  Check for driver errors:
+
+        adb shell 'dmesg | grep -iE "pm660-haptics|sequence transition failed|short circuit|failed"'
+
+The force-feedback callback rule
+--------------------------------
+
+Linux input force-feedback callbacks are not normal sleepable driver entry
+points.  playback() and set_gain() can run while the input core holds
+input_dev->event_lock with interrupts disabled.  Do not perform regmap I/O,
+regulator operations, mutex locking or sleeps directly from those callbacks.
+
+This driver records the requested event under a spinlock and queues work to a
+workqueue.  All PMIC programming remains in process context.  Moving PM660
+register writes back into the FF callback can produce scheduling-while-atomic
+failures or worse.
+
+Porting from leds-qpnp-haptics
+------------------------------
+
+A reliable way to bring up another PM660 board is:
+
+1. Keep the old driver or an old-kernel build available as the reference.
+2. Record its actuator type, VMAX, current limit, play rate, brake setting and
+   the relevant PM660 register state while the motor is physically running.
+3. Start the input driver in ERM direct/fixed mode if the board uses an ERM.
+4. Copy only board values which are supported by the reference.  In
+   particular, do not assume Sony's 3000 mV or EN_CTL3=0xff is correct.
+5. Test 50--120 ms one-shot pulses before spending time on prebaked effects.
+6. Once direct playback is proven, tune CLICK/TICK/THUD/POP/HEAVY durations.
+7. Add a direct ON/OFF pattern for DOUBLE_CLICK and increase only its quiet
+   gap until the motor has time to coast down between hits.
+8. Decide whether the motor can tolerate voltage scaling.  If low VMAX makes
+   it fail to start, use fixed VMAX, disable FF_GAIN and use duration-based
+   strength instead.
+9. Only after the basic path is known-good should buffer mode be tried.
+
+This procedure is useful for boards where the newer generic qti-haptics
+implementation probes successfully but produces no useful mechanical output.
+A successful PMIC start (BUSY set) proves less than it first appears: source
+selection, analog gate state and motor spin-up time still determine whether
+the user feels anything.
+
+LRA bring-up and legacy buffer mode
+-----------------------------------
+
+LRA should be treated separately from ERM.  Its qcom,play-rate-us is the
+resonance period, so changing it merely to make an effect longer or shorter is
+usually the wrong first experiment.  Unless the board has been characterized
+for variable rate, leave qcom,lra-allow-variable-play-rate absent and keep all
+child effects at the parent resonance period.
+
+The input driver accepts qcom,lra-constant-play-mode.  "auto" is the later QTI
+policy, "direct" forces VMAX-source constants, and "buffer" forces constant
+requests through the PM660 sample buffer.  The last mode exists specifically
+for boards whose working legacy driver used qcom,play-mode = "buffer".  Long
+constant requests are represented with the eight-sample hardware buffer plus
+wave/sample repeat fields instead of being silently truncated to eight
+samples.
+
+For a board migrated from leds-qpnp-haptics, record at least these values from
+the working build before changing drivers:
+
+        CFG1 / actuator type
+        CFG2 / sine versus square
+        SEL / direct versus buffer
+        VMAX
+        RATE_CFG1 and RATE_CFG2
+        EN_CTL2 and BRAKE
+        EN_CTL3
+        AUTO_RES_CFG and AUTO_RES_CTRL
+        SC_DEB_CFG
+
+The old PM660 QPNP LRA defaults matter.  With no explicit properties it used
+ZXD auto resonance, high-Z opt3 and a 32-period resonance calibration period.
+It also rejected measured resonance periods outside a default +/-25 percent
+window before updating RATE.  The input driver uses the same LRA defaults and
+accepts the old drive-period variation properties when a board needs a tighter
+or wider window.
+
+A useful BQ Zangya/Zangya Pro first test, based on the known working legacy
+board override, is 1700 mV, sine, 4255 us, buffer constants, global brake
+enabled with a zero brake pattern, and the legacy LRA auto-resonance defaults.
+The old board file contained qcom,sc-deb-cycles = <1>, but the legacy driver
+read qcom,sc-dbc-cycles; use the canonical property with <8> when reproducing
+the old driver's effective default.
+
+If generic predefined effects contain 3600 mV child overrides, cap them with
+qcom,max-effect-vmax-mv before testing on a lower-voltage board.  This avoids a
+prebaked CLICK bypassing the safe parent qcom,vmax-mv setting.
+
+For the first LRA bring-up it is also reasonable to set qcom,disable-ff-gain
+and prove full-strength ON/PERFORM operation before testing amplitude control.
+Once playback is stable, remove that property and verify low, medium and high
+amplitudes individually.
+
+Direct mode versus buffer mode
+------------------------------
+
+For direct ERM, expect HAP_SEL source bits to read as 0 (the diagnostic line
+shows SEL=00 on the Sony board).  For the internal waveform buffer, the source
+field is 1 (normally visible as SEL=10 because the field is in bits 5:4).
+
+If direct mode works and buffer mode does not, keep the board on direct mode.
+There is no requirement that an ERM use the buffer just because the Android
+HAL sends a predefined effect.
+
+Amplitude control
+-----------------
+
+FF_GAIN is useful only if changing drive voltage gives a usable and monotonic
+mechanical result.  Some ERMs have a startup threshold: below it they do not
+become "weaker", they simply do not start.  Advertising amplitude control on
+such a configuration gives Android a capability which behaves badly.
+
+For fixed-drive direct ERM, the driver therefore suppresses FF_GAIN.  Android
+EffectStrength can still be represented with qcom,erm-strength-duration-percent.
+
+If another ERM works well with voltage scaling, select:
+
+        qcom,erm-vmax-mode = "scale";
+
+and do not set qcom,disable-ff-gain.  Test the entire amplitude range before
+shipping it.
+
+Short-circuit handling
+----------------------
+
+The short-circuit IRQ is a real fault path.  A one-off status indication is
+cleared, but repeated short circuits inside the driver's time window cause the
+haptics block to be disabled.  Treat persistent short-circuit messages as a
+hardware/tuning problem rather than trying to hide the warning.
+
+QTI HAL messages which are not basic-playback failures
+------------------------------------------------------
+
+Two groups of Android log messages can appear even when ON/PERFORM haptics are
+working correctly.
+
+1. primitive_duration
+
+   Some QTI AIDL vibrator HAL versions probe:
+
+        /sys/class/qcom-haptics/primitive_duration
+
+   and query composite primitive IDs 0..8.  This driver intentionally does not
+   create that node yet.  In that HAL, a non-zero primitive duration also
+   causes CAP_COMPOSE_EFFECTS to be advertised.  Providing the sysfs node
+   without implementing the matching primitive effect IDs and composition
+   playback would therefore be incorrect.
+
+   Messages such as:
+
+        open /sys/class/qcom-haptics/primitive_duration failed
+        Supported primitive ... returned unsupported
+
+   are feature-query noise, not evidence that CLICK/THUD/oneshot playback
+   failed.  Full composition support should be added as one complete feature:
+   primitive definitions, durations, playback IDs and capability reporting.
+
+2. frequency profile
+
+   Android can also print "Invalid frequency profile" when the HAL does not
+   provide resonant-frequency/output-acceleration data.  That data is mainly
+   meaningful to frequency-controllable haptics.  Its absence does not prevent
+   a basic ERM direct pulse from working.
+
+Common symptoms
+---------------
+
+Motor never moves, but STATUS1 busy=1:
+        Compare direct versus buffer source, EN_CTL3, VMAX, actuator type and
+        brake configuration with the board's working legacy driver.  BUSY only
+        tells you that PM660 accepted a play command.
+
+CLICK works but TICK/POP seem dead:
+        Test raw one-shot durations.  The ERM probably has not spun up before
+        the short effect ends.  Increase the direct effect duration rather
+        than immediately raising voltage.
+
+DOUBLE_CLICK feels like one long vibration:
+        Increase the OFF phase.  An ERM continues rotating after drive is
+        removed, so an electrical gap can be mechanically invisible.
+
+Low Android amplitude makes vibration disappear:
+        Use fixed VMAX/direct mode and disable FF_GAIN, then express prebaked
+        strength with duration percentages.
+
+A later effect uses the wrong strength:
+        Check whether the HAL sends both FF_GAIN and effect magnitude.  Do not
+        multiply a persistent gain into a magnitude which userspace has
+        already scaled; that squares the requested amplitude.
+
+Kernel crashes with scheduling-while-atomic:
+        Check that playback()/set_gain() only queue work.  Regmap, regulator,
+        mutex and sleep operations belong in worker context.
+
+Effect stops before the second software pulse:
+        Ensure the duration returned through FF_CUSTOM includes any direct
+        idle guard used between phases.
+
+Final validation checklist
+--------------------------
+
+Before considering a new board profile finished, verify all of the following:
+
+- qti-haptics appears as an input device.
+- A direct one-shot produces physical vibration.
+- The configured VMAX and EN_CTL3 agree with the board's reference driver.
+- No persistent short-circuit warning appears.
+- Effects 0..5 all reach the kernel and are physically distinguishable enough
+  for the actuator.
+- DOUBLE_CLICK contains a perceivable quiet gap.
+- Normal SystemUI touch feedback respects the intended LIGHT/MEDIUM/STRONG
+  policy.
+- Ten rapid effect replacements leave no stale pulse running.
+- Suspend/shutdown/off leave EN_CTL1/module disabled.
+- The device tree contains board tuning; the C driver does not need a new
+  product-name conditional for the port.
+
+Device-tree property details and a complete Sony example are in
+Documentation/devicetree/bindings/input/qcom,pm660-haptics.txt.

@@ -193,6 +193,15 @@ config INPUT_QTI_HAPTICS
 	  is capable of driving both LRA and ERM vibrators.  This module provides
 	  haptic feedback for user actions such as a long press on the touch screen.
 
+config INPUT_QTI_PM660_HAPTICS
+	tristate "Haptics support for Qualcomm PM660"
+	depends on MFD_SPMI_PMIC
+	help
+	  Say Y here to enable the PM660 haptics block using the Linux input
+	  force-feedback interface. The driver supports constant vibration,
+	  gain control, predefined custom effects, active braking, short-circuit
+	  protection and PM660 LRA auto-resonance handling.
+
 config INPUT_SPARCSPKR
 	tristate "SPARC Speaker support"
 	depends on PCI && SPARC64

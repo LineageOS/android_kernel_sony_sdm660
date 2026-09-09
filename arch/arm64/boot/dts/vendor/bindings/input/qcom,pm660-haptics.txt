@@ -1,0 +1,388 @@
+Qualcomm PM660 haptics controller
+================================
+
+The PM660 haptics block can drive either an ERM or an LRA and is exposed to
+userspace through the Linux input force-feedback interface.  PM660 boards are
+not all wired or tuned the same way, so values which affect the analog drive
+path and ERM playback policy belong in the board device tree rather than in
+the driver.
+
+The driver also accepts the old qcom,qpnp-haptics and qcom,qpnp-haptic
+compatible strings to ease migration from the LED-class QPNP driver.  New
+PM660 device trees should use qcom,pm660-haptics.
+
+Required properties
+-------------------
+
+- compatible:
+        Must be "qcom,pm660-haptics" for new device trees.
+
+- reg:
+        Base address of the PM660 haptics peripheral.
+
+- interrupts / interrupt-names:
+        The play and short-circuit interrupts.  The preferred names are
+        "hap-play-irq" and "hap-sc-irq".  "play-irq" and "sc-irq" are also
+        accepted for compatibility with older trees.
+
+- qcom,actuator-type:
+        Either the string "erm" or "lra".  The old numeric form is also
+        accepted: 0 for LRA and 1 for ERM.
+
+Common optional properties
+--------------------------
+
+- qcom,vmax-mv:
+        Nominal maximum drive voltage in millivolts.  The hardware range is
+        116 through 3596 mV in 116 mV steps.  Values are clamped to that
+        range.  Default: 3000.
+
+- qcom,ilim-ma:
+        Current limit.  PM660 selects either 400 mA or 800 mA.  Values below
+        800 select 400 mA and values of 800 or greater select 800 mA.
+        Default: 800.
+
+- qcom,max-effect-vmax-mv:
+        Optional safety ceiling for qcom,wf-vmax-mv in child effects.  It does
+        not change qcom,vmax-mv; it only prevents a child pattern from raising
+        VMAX above the board limit.  Default: 3596.  This is useful when
+        reusing generic Qualcomm effect nodes on a board whose motor is rated
+        for a lower voltage.
+
+- qcom,play-rate-us:
+        Wave sample period in microseconds.  The old
+        qcom,wave-play-rate-us name is also accepted.  PM660 programs this in
+        5 us steps.  Default: 6667.
+
+- qcom,sc-dbc-cycles:
+        Short-circuit debounce request, in PM660 cycles.  Values from 0 through
+        32 are accepted and mapped to the four hardware settings: values below
+        8 select code 0, 8..15 select code 1, 16..31 select code 2, and 32
+        selects code 3.  The old qcom,sc-deb-cycles spelling is also accepted.
+        Default: 8.
+
+- qcom,en-brake:
+        Enable PM660 braking for effects which use the global brake setting.
+
+- qcom,brake-pattern:
+        Four brake samples.  Each sample uses the low two bits.  The property
+        may be written as four bytes or four 32-bit cells.
+
+- qcom,en-ctl3:
+        Raw value written to HAP_EN_CTL3.  This register gates parts of the
+        analog drive path and is deliberately board configurable.  Default:
+        0xfd, which matches the later Qualcomm PM660 input driver setup.
+
+        A known Sony PM660 ERM requires 0xff.  Do not copy 0xff to another
+        board only because it works on that device; compare against the
+        register state used by the board's working downstream/legacy driver.
+
+        HAP_EN_CTL3 bits are:
+          bit 7  H-bridge enable
+          bit 6  PWM signal enable
+          bit 5  current-limit enable
+          bit 4  current-limit closed-loop enable
+          bit 3  auto-resonance bias enable
+          bit 2  DAC enable
+          bit 1  zero-crossing hysteresis enable
+          bit 0  PWM control enable
+
+- qcom,direct-idle-guard-periods:
+        Number of play-rate periods to wait after clearing PLAY before
+        disabling the module for direct/VMAX playback.  Some ERMs need this
+        time for braking and the output stage to settle.  Default: 4.
+        Set to 0 only on hardware which has been verified not to need a
+        shutdown guard.
+
+- qcom,disable-ff-gain:
+        Do not advertise FF_GAIN on the input device.  This is useful when the
+        board cannot provide meaningful voltage-based amplitude control.
+        Direct ERM with fixed VMAX implies this setting automatically.
+
+- vdd-supply:
+        Optional regulator used by the haptics block.
+
+- vcc_pon-supply:
+        Older name accepted as an alternative to vdd-supply.
+
+ERM playback policy
+-------------------
+
+The newer Qualcomm haptics driver commonly turns short constant effects and
+predefined patterns into PM660 waveform-buffer playback.  That is not a safe
+assumption for every legacy ERM design.  The PM660 driver therefore has an
+explicit ERM policy.
+
+- qcom,erm-play-mode:
+        "direct" or "buffer".
+
+        "direct" uses the VMAX source (SEL=0) for ERM constants and
+        predefined effects.  Multi-pulse predefined effects are sequenced in
+        software as direct ON/OFF phases.  This is the default because it is
+        closest to the old QPNP ERM driver and is a useful first bring-up
+        mode.
+
+        "buffer" uses the PM660 waveform buffer for predefined effects and
+        for short constants, following the newer QTI-style behavior.
+
+- qcom,erm-vmax-mode:
+        "fixed" or "scale".  This applies to direct ERM playback.
+
+        "fixed" keeps the configured/effect VMAX for every prebaked strength.
+        This is the default and is useful for ERMs which fail to start below a
+        minimum voltage.
+
+        "scale" multiplies VMAX by the effect magnitude.  Use this only after
+        verifying that the motor starts reliably across the intended range.
+
+- qcom,erm-strength-duration-percent:
+        Three percentages for LIGHT, MEDIUM and STRONG prebaked effects.
+        Example:
+
+                qcom,erm-strength-duration-percent = <65 100 140>;
+
+        The property enables duration-based ERM strength scaling.  Only ON
+        phases are scaled; OFF gaps are left unchanged so a multi-pulse shape
+        does not collapse as strength changes.  Each value must be 1..400.
+        If this property is absent, direct effect durations are not strength
+        scaled.
+
+        Duration scaling is particularly useful with fixed VMAX.  A board
+        using qcom,erm-vmax-mode = "scale" can omit this property if voltage
+        scaling alone gives the desired strength range.
+
+LRA properties
+--------------
+
+These properties correspond to PM660 auto-resonance configuration.  They are
+ignored for ERM actuators.
+
+- qcom,lra-resonance-sig-shape:
+        "sine" or "square".  qcom,wave-shape is accepted as the older name.
+
+- qcom,lra-auto-resonance-mode:
+        "zxd" or "qwd".  qcom,lra-auto-res-mode is accepted as the older
+        name.
+
+- qcom,lra-high-z:
+        "opt0" (or "none"), "opt1", "opt2" or "opt3".  Default: "opt3",
+        matching the old PM660 QPNP driver when the property was absent.
+
+- qcom,lra-res-cal-period:
+        Auto-resonance calibration period.  Values are clamped to 4..256.
+        Default: 32, matching the old PM660 QPNP driver.
+
+- qcom,lra-qwd-drive-duration:
+        0 or 1.  Overrides the QWD drive-duration bit.
+
+- qcom,lra-calibrate-at-eop:
+        0 or 1.  Overrides calibration-at-end-of-playback behavior.
+
+- qcom,auto-res-err-recovery-hw:
+        Enable PM660 hardware auto-resonance error recovery.
+
+- qcom,lra-allow-variable-play-rate:
+        Allow a child qcom,wf-play-rate-us to differ from the parent LRA
+        resonance period.  If absent, every LRA child effect is forced to the
+        parent qcom,play-rate-us value.  This matches the later Qualcomm input
+        driver and avoids accidentally driving an LRA far from resonance.
+
+- qcom,drive-period-code-max-variation-pct:
+- qcom,drive-period-code-min-variation-pct:
+        Accepted variation of an auto-resonance measurement from the nominal
+        LRA period before the driver writes the measured value back to RATE.
+        Each value must be 1..99.  Default: 25 percent for each direction,
+        matching the old QPNP driver.  Out-of-range measurements are ignored.
+
+- qcom,lra-constant-play-mode:
+        Select the source used for FF_CONSTANT / Android on() requests on an
+        LRA.  Valid values are "auto", "direct" and "buffer".  Default: auto.
+
+        "auto" keeps the later Qualcomm policy: constants shorter than 20 ms
+        use the internal buffer, while longer constants use the VMAX source.
+
+        "direct" always uses the VMAX source.
+
+        "buffer" always uses the waveform buffer.  The driver chooses pattern
+        and hardware repeat counts to approximate the requested duration.
+        Explicit buffer mode keeps LRA auto-resonance available, as the old
+        PM660 QPNP driver did.
+
+        qcom,play-mode = "direct" or "buffer" is accepted as a legacy alias
+        for LRA.  The older "audio" and "pwm" modes are not implemented by
+        this input driver.
+
+Effect child nodes
+------------------
+
+Each available child node describes one predefined force-feedback effect.
+Effect IDs must be unique.
+
+- qcom,effect-id:
+        Required.  Android's basic prebaked Effect IDs normally use:
+
+          0  CLICK
+          1  DOUBLE_CLICK
+          2  TICK
+          3  THUD
+          4  POP
+          5  HEAVY_CLICK
+
+- qcom,wf-vmax-mv:
+        Optional per-effect VMAX.  Defaults to qcom,vmax-mv and is capped by
+        qcom,max-effect-vmax-mv when that parent property is present.
+
+- qcom,wf-play-rate-us:
+        Optional per-effect sample period.  Defaults to qcom,play-rate-us.
+        For LRA, it is ignored unless qcom,lra-allow-variable-play-rate is
+        present on the parent.
+
+- qcom,wf-pattern:
+        Waveform bytes, up to 32 samples.  It is required for buffer-mode
+        effects.  For direct ERM, it may be omitted when either
+        qcom,erm-direct-duration-ms or qcom,erm-direct-pattern-ms is present.
+
+        PM660 waveform samples use bit 7 for sign and bits 5:1 for amplitude.
+        Bit 6 is not passed to the PM660 sample buffer by this driver; the old
+        PM660 implementation treats per-sample overdrive as unsupported.
+
+- qcom,wf-repeat-count:
+        Waveform repeat count.  Supported hardware choices are rounded to one
+        of 1, 2, 4, 8, 16, 32, 64 or 128.
+
+- qcom,wf-s-repeat-count:
+        Per-sample repeat count.  Supported hardware choices are rounded to
+        one of 1, 2, 4 or 8.
+
+- qcom,wf-brake-pattern:
+        Up to four per-effect brake samples.  If absent, the child inherits
+        qcom,en-brake and qcom,brake-pattern from the parent.  If present, the
+        child pattern replaces the parent setting; an all-zero child pattern
+        disables braking for that effect.
+
+- qcom,lra-auto-resonance-disable:
+        Disable LRA auto-resonance for this effect.
+
+- qcom,erm-direct-duration-ms:
+        Direct ERM baseline duration for a single-pulse effect.  Range:
+        1..15000 ms.  Prebaked strength scaling, when enabled, is applied to
+        this ON duration.
+
+- qcom,erm-direct-pattern-ms:
+        Direct ERM software pattern.  Give an odd number of 1..8 durations,
+        alternating ON/OFF and starting with ON.  Example:
+
+                qcom,erm-direct-pattern-ms = <70 80 70>;
+
+        This describes a 70 ms pulse, an 80 ms quiet gap and a second 70 ms
+        pulse.  ON phases may be strength-scaled.  OFF phases are not.
+
+Sony SDM630/PM660 ERM example
+-----------------------------
+
+The following values are known to work on the Sony board used during this
+bring-up.  They are an example, not a PM660-wide recommendation.
+
+        haptics@c000 {
+                compatible = "qcom,pm660-haptics";
+                reg = <0xc000 0x100>;
+
+                qcom,actuator-type = "erm";
+                qcom,vmax-mv = <3000>;
+                qcom,ilim-ma = <800>;
+                qcom,sc-dbc-cycles = <8>;
+                qcom,play-rate-us = <6667>;
+                qcom,en-ctl3 = <0xff>;
+                qcom,en-brake;
+
+                qcom,erm-play-mode = "direct";
+                qcom,erm-vmax-mode = "fixed";
+                qcom,disable-ff-gain;
+                qcom,direct-idle-guard-periods = <4>;
+                qcom,erm-strength-duration-percent = <65 100 140>;
+
+                click {
+                        qcom,effect-id = <0>;
+                        qcom,erm-direct-duration-ms = <90>;
+                };
+
+                double-click {
+                        qcom,effect-id = <1>;
+                        qcom,erm-direct-pattern-ms = <70 80 70>;
+                };
+
+                tick {
+                        qcom,effect-id = <2>;
+                        qcom,erm-direct-duration-ms = <55>;
+                };
+
+                thud {
+                        qcom,effect-id = <3>;
+                        qcom,erm-direct-duration-ms = <100>;
+                };
+
+                pop {
+                        qcom,effect-id = <4>;
+                        qcom,erm-direct-duration-ms = <70>;
+                };
+
+                heavy-click {
+                        qcom,effect-id = <5>;
+                        qcom,erm-direct-duration-ms = <150>;
+                };
+        };
+
+
+BQ Zangya/Zangya Pro PM660 LRA starting point
+---------------------------------------------
+
+The old BQ tree used an LRA in PM660 buffer mode.  Its board override reduced
+VMAX to 1700 mV, selected sine drive at 4255 us and removed the inherited QWD
+settings.  A conservative input-driver starting point is therefore:
+
+        &pm660_haptics {
+                compatible = "qcom,pm660-haptics";
+                qcom,actuator-type = "lra";
+                qcom,vmax-mv = <1700>;
+                qcom,max-effect-vmax-mv = <1700>;
+                qcom,ilim-ma = <800>;
+                qcom,wave-shape = "sine";
+                qcom,wave-play-rate-us = <4255>;
+                qcom,sc-dbc-cycles = <8>;
+                qcom,en-brake;
+                qcom,brake-pattern = [00 00 00 00];
+
+                qcom,lra-auto-resonance-mode = "zxd";
+                qcom,lra-high-z = "opt3";
+                qcom,lra-res-cal-period = <32>;
+                qcom,lra-constant-play-mode = "buffer";
+        };
+
+The old BQ board file used the spelling qcom,sc-deb-cycles = <1>.  The legacy
+leds-qpnp-haptics.c implementation read qcom,sc-dbc-cycles instead, so that
+particular property was not what selected the working hardware debounce value;
+the driver's default was 8.  Use the canonical spelling above when reproducing
+the old behavior.
+
+Do not copy qcom,en-ctl3 from the Sony ERM example.  The old QPNP driver did
+not program EN_CTL3, so first capture that register from the working BQ legacy
+configuration and add an explicit qcom,en-ctl3 only if the board needs a value
+different from the generic 0xfd default.
+
+If predefined effect nodes from a generic Qualcomm PM660 tree contain
+qcom,wf-vmax-mv = <3600>, keep qcom,max-effect-vmax-mv = <1700> or remove the
+per-effect voltage overrides.  Likewise, leave
+qcom,lra-allow-variable-play-rate absent for the first test so every effect
+stays at the measured 4255 us LRA period.
+
+Starting another PM660 ERM port
+-------------------------------
+
+When migrating a board from leds-qpnp-haptics, start from the values in that
+board's working legacy device tree and register state.  A useful initial
+policy is direct ERM with fixed VMAX, but the voltage, EN_CTL3 value, brake
+setting and play rate should come from the board being ported.  Do not assume
+the Sony values above are safe or correct for another motor.
+
+See Documentation/input/qti-pm660-haptics.txt for a bring-up and test
+procedure.
