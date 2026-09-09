@@ -3909,14 +3909,17 @@ EXPORT_SYMBOL_GPL(regulator_allow_bypass);
 int regulator_register_ocp_notification(struct regulator *regulator,
 			struct regulator_ocp_notification *notification)
 {
-	struct regulator_dev *rdev = regulator->rdev;
+	struct regulator_dev *rdev;
 	int ret;
 
+	if (!regulator)
+		return -EINVAL;
+
+	rdev = regulator->rdev;
 	mutex_lock(&rdev->mutex);
 
-	/* sanity check */
 	if (!rdev->desc->ops->register_ocp_notification) {
-		ret = -EINVAL;
+		ret = -EOPNOTSUPP;
 		goto out;
 	}
 

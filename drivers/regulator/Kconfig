@@ -1180,7 +1180,7 @@ config REGULATOR_PM8008
 
 config SOMC_LCD_OCP_ENABLED
 	bool "enable SoMC LCD OCP function"
+	depends on REGULATOR_QPNP_LABIBB
 	help
 	  Select this to enable SoMC LCD Over current protection function.
 endif
-

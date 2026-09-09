@@ -1951,10 +1951,10 @@ static int wled_flash_device_register(struct wled *wled)
 static int wled_read_optional_u32(struct device_node *node,
 				  const char *name, u32 *value)
 {
-	int rc;
+	if (!of_find_property(node, name, NULL))
+		return 0;
 
-	rc = of_property_read_u32(node, name, value);
-	return rc == -EINVAL ? 0 : rc;
+	return of_property_read_u32(node, name, value);
 }
 
 static int wled_flash_configure(struct wled *wled)
@@ -2324,10 +2324,14 @@ static int wled_configure(struct wled *wled, struct device *dev)
 
 		wled->pmic_rev_id = get_revid_data(revid_node);
 		of_node_put(revid_node);
-		if (IS_ERR_OR_NULL(wled->pmic_rev_id)) {
-			pr_err("Unable to get pmic_revid rc=%ld\n",
-				PTR_ERR(wled->pmic_rev_id));
+		if (IS_ERR(wled->pmic_rev_id)) {
+			rc = PTR_ERR(wled->pmic_rev_id);
+			pr_err("Unable to get pmic_revid rc=%d\n", rc);
 			wled->pmic_rev_id = NULL;
+			return rc;
+		}
+		if (!wled->pmic_rev_id) {
+			pr_err("Unable to get pmic_revid\n");
 			return -EPROBE_DEFER;
 		}
 	}
@@ -2348,10 +2352,11 @@ static int wled_configure(struct wled *wled, struct device *dev)
 	}
 
 	for (i = 0; i < size; ++i) {
-		rc = of_property_read_u32(dev->of_node, u32_opts[i].name, &val);
-		if (rc == -EINVAL) {
+		if (!of_find_property(dev->of_node, u32_opts[i].name, NULL))
 			continue;
-		} else if (rc < 0) {
+
+		rc = of_property_read_u32(dev->of_node, u32_opts[i].name, &val);
+		if (rc < 0) {
 			pr_err("error reading '%s'\n", u32_opts[i].name);
 			return rc;
 		}
@@ -2406,9 +2411,9 @@ static int wled_configure_brightness(struct wled *wled)
 	u32 max_brightness = WLED_MAX_BRIGHTNESS_12B;
 	int rc;
 
-	rc = of_property_read_u32(dev->of_node, "max-brightness",
-				  &max_brightness);
-	if (rc < 0 && rc != -EINVAL)
+	rc = wled_read_optional_u32(dev->of_node, "max-brightness",
+				    &max_brightness);
+	if (rc < 0)
 		return rc;
 
 	if ((is_wled4(wled) && max_brightness != WLED_MAX_BRIGHTNESS_12B) ||
@@ -2422,9 +2427,9 @@ static int wled_configure_brightness(struct wled *wled)
 	if (is_wled5(wled) && wled->cfg.cabc_sel)
 		max_brightness = WLED_MAX_BRIGHTNESS_12B;
 
-	rc = of_property_read_u32(dev->of_node, "default-brightness",
-				  &brightness);
-	if (rc < 0 && rc != -EINVAL)
+	rc = wled_read_optional_u32(dev->of_node, "default-brightness",
+				    &brightness);
+	if (rc < 0)
 		return rc;
 	if (brightness > max_brightness) {
 		dev_err(dev, "default-brightness %u exceeds maximum %u\n",

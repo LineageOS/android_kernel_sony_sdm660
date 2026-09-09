@@ -401,8 +401,8 @@ do {									\
 	disable_irq_nosync(irq_num);					\
 } while (0)
 
-#define IRQF_LAB_FLAGS	(IRQF_DISABLED | IRQF_ONESHOT | IRQF_TRIGGER_LOW)
-#define IRQF_IBB_FLAGS	(IRQF_DISABLED | IRQF_ONESHOT | IRQF_TRIGGER_HIGH)
+#define IRQF_LAB_FLAGS	(IRQF_ONESHOT | IRQF_TRIGGER_LOW)
+#define IRQF_IBB_FLAGS	(IRQF_ONESHOT | IRQF_TRIGGER_HIGH)
 
 #define CHATTER_CNT_START		1
 #define DEFAULT_TARGET_CHATTER_CNT	3
@@ -3642,26 +3642,6 @@ static int register_qpnp_lab_regulator(struct qpnp_labibb *labibb,
 		}
 
 		labibb->lab_vreg.vreg_enabled = 1;
-#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
-		/* request interrupt */
-		rc = qpnp_lab_request_interrupt(labibb);
-		if (rc) {
-			pr_err("lab request interrupt failed rc=%d\n",
-								rc);
-			return rc;
-		}
-
-		rc = devm_request_threaded_irq(labibb->dev,
-				labibb->lab_vreg_irq, NULL,
-				lab_vreg_handler,
-				IRQF_LAB_FLAGS,
-				"lab_vreg_not_ok_interrupt", labibb);
-		if (rc) {
-			pr_err("Failed to register 'lab_vreg_not_ok_interrupt' irq rc=%d\n",
-						rc);
-			return rc;
-		}
-#endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 	}
 
 	rc = qpnp_lab_register_interrupts(labibb);
@@ -3724,6 +3704,28 @@ static int register_qpnp_lab_regulator(struct qpnp_labibb *labibb,
 		dev_err(labibb->dev, "qpnp lab regulator name missing\n");
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
+	irq_set_status_flags(labibb->lab_vreg_irq, IRQ_NOAUTOEN);
+	rc = devm_request_threaded_irq(labibb->dev,
+				       labibb->lab_vreg_irq, NULL,
+				       lab_vreg_handler, IRQF_LAB_FLAGS,
+				       "lab_vreg_not_ok_interrupt", labibb);
+	if (rc) {
+		pr_err("Failed to register LAB VREG-not-OK irq, rc=%d\n",
+		       rc);
+		return rc;
+	}
+
+	if (labibb->lab_vreg.vreg_enabled) {
+		rc = qpnp_lab_request_interrupt(labibb);
+		if (rc) {
+			pr_err("lab request interrupt failed rc=%d\n", rc);
+			return rc;
+		}
+		enable_irq(labibb->lab_vreg_irq);
+	}
+#endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 
 	return 0;
 }
@@ -4913,26 +4915,6 @@ static int register_qpnp_ibb_regulator(struct qpnp_labibb *labibb,
 			return rc;
 
 		labibb->ibb_vreg.vreg_enabled = 1;
-#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
-		/* request interrupt */
-		rc = qpnp_ibb_request_interrupt(labibb);
-		if (rc) {
-			pr_err("ibb request interrupt failed rc=%d\n",
-								rc);
-			return rc;
-		}
-
-		rc = devm_request_threaded_irq(labibb->dev,
-				labibb->ibb_vreg_irq, NULL,
-				ibb_vreg_handler,
-				IRQF_IBB_FLAGS,
-				"ibb_vreg_not_ok_interrupt", labibb);
-		if (rc) {
-			pr_err("Failed to register 'ibb_vreg_not_ok_interrupt' irq rc=%d\n",
-						rc);
-			return rc;
-		}
-#endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 	} else {
 		/* SWIRE_RDY and IBB_MODULE_EN not enabled */
 		rc = qpnp_ibb_dt_init(labibb, of_node);
@@ -5043,6 +5025,28 @@ static int register_qpnp_ibb_regulator(struct qpnp_labibb *labibb,
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
+	irq_set_status_flags(labibb->ibb_vreg_irq, IRQ_NOAUTOEN);
+	rc = devm_request_threaded_irq(labibb->dev,
+				       labibb->ibb_vreg_irq, NULL,
+				       ibb_vreg_handler, IRQF_IBB_FLAGS,
+				       "ibb_vreg_not_ok_interrupt", labibb);
+	if (rc) {
+		pr_err("Failed to register IBB VREG-not-OK irq, rc=%d\n",
+		       rc);
+		return rc;
+	}
+
+	if (labibb->ibb_vreg.vreg_enabled) {
+		rc = qpnp_ibb_request_interrupt(labibb);
+		if (rc) {
+			pr_err("ibb request interrupt failed rc=%d\n", rc);
+			return rc;
+		}
+		enable_irq(labibb->ibb_vreg_irq);
+	}
+#endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
+
 	return 0;
 }
 
@@ -5070,9 +5074,10 @@ static int qpnp_lab_register_irq(struct device_node *child,
 #ifdef CONFIG_SOMC_LCD_OCP_ENABLED
 	labibb->lab_vreg_irq =
 			of_irq_get_byname(child, "lab_vreg_not_ok_interrupt");
-	if (!labibb->lab_vreg_irq) {
-		pr_err("Invalid lab_vreg_not_ok_interrupt irq\n");
-		return -EINVAL;
+	if (labibb->lab_vreg_irq < 0) {
+		pr_err("Invalid LAB VREG-not-OK irq, rc=%d\n",
+		       labibb->lab_vreg_irq);
+		return labibb->lab_vreg_irq;
 	}
 #endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 
@@ -5093,9 +5098,10 @@ static int qpnp_ibb_register_irq(struct device_node *child,
 #ifdef CONFIG_SOMC_LCD_OCP_ENABLED
 	labibb->ibb_vreg_irq =
 			of_irq_get_byname(child, "ibb_vreg_not_ok_interrupt");
-	if (!labibb->ibb_vreg_irq) {
-		pr_err("Invalid ibb_vreg_not_ok_interrupt irq\n");
-		return -EINVAL;
+	if (labibb->ibb_vreg_irq < 0) {
+		pr_err("Invalid IBB VREG-not-OK irq, rc=%d\n",
+		       labibb->ibb_vreg_irq);
+		return labibb->ibb_vreg_irq;
 	}
 #endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 
@@ -5310,6 +5316,9 @@ static int qpnp_labibb_regulator_probe(struct platform_device *pdev)
 	const char *mode_name;
 	u8 type, revision;
 	int rc = 0;
+#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
+	u32 chatter;
+#endif
 
 	labibb = devm_kzalloc(&pdev->dev, sizeof(*labibb), GFP_KERNEL);
 	if (labibb == NULL)
@@ -5336,6 +5345,7 @@ static int qpnp_labibb_regulator_probe(struct platform_device *pdev)
 	}
 
 	labibb->pmic_rev_id = get_revid_data(revid_dev_node);
+	of_node_put(revid_dev_node);
 	if (IS_ERR(labibb->pmic_rev_id)) {
 		pr_debug("Unable to get revid data\n");
 		return -EPROBE_DEFER;
@@ -5382,18 +5392,30 @@ static int qpnp_labibb_regulator_probe(struct platform_device *pdev)
 	labibb_vreg_check.vreg_check_working = false;
 	labibb_vreg_check.target_chatter_cnt = DEFAULT_TARGET_CHATTER_CNT;
 	rc = of_property_read_u32(labibb->dev->of_node,
-		"somc,vreg-target-chatter-cnt",
-		&(labibb_vreg_check.target_chatter_cnt));
-	if (rc)
+		"somc,vreg-target-chatter-cnt", &chatter);
+	if (rc) {
 		pr_info("qpnp_labibb: Target chatter count sets default.\n");
+	} else {
+		if (!chatter || chatter > INT_MAX) {
+			pr_err("Invalid target chatter count %u\n", chatter);
+			return -EINVAL;
+		}
+		labibb_vreg_check.target_chatter_cnt = chatter;
+	}
 
 	labibb_vreg_check.target_chatter_check_interval
 					= DEFAULT_TARGET_CHATTER_INTERVAL;
 	rc = of_property_read_u32(labibb->dev->of_node,
-		"somc,vreg-target-chatter-interval",
-		&(labibb_vreg_check.target_chatter_check_interval));
-	if (rc)
+		"somc,vreg-target-chatter-interval", &chatter);
+	if (rc) {
 		pr_info("qpnp_labibb: Target chatter interval sets default.\n");
+	} else {
+		if (!chatter || chatter > INT_MAX) {
+			pr_err("Invalid target chatter interval %u\n", chatter);
+			return -EINVAL;
+		}
+		labibb_vreg_check.target_chatter_check_interval = chatter;
+	}
 
 	/* initialize vreg_check_worker */
 	INIT_DELAYED_WORK(&labibb_vreg_check.vreg_check_work,
@@ -5487,15 +5509,12 @@ static int qpnp_labibb_regulator_probe(struct platform_device *pdev)
 		case QPNP_IBB_TYPE:
 			labibb->ibb_base = base;
 			labibb->ibb_dig_major = revision;
-			qpnp_ibb_register_irq(child, labibb);
-#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
 			rc = qpnp_ibb_register_irq(child, labibb);
 			if (rc) {
 				pr_err("Failed to register IBB IRQ rc=%d\n",
 							rc);
 				goto fail_registration;
 			}
-#endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 			rc = register_qpnp_ibb_regulator(labibb, child);
 			if (rc < 0)
 				goto fail_registration;
@@ -5545,12 +5564,6 @@ fail_registration:
 		regulator_unregister(labibb->lab_vreg.rdev);
 	if (labibb->ibb_vreg.rdev)
 		regulator_unregister(labibb->ibb_vreg.rdev);
-#ifdef CONFIG_SOMC_LCD_OCP_ENABLED
-	if (labibb->lab_vreg_irq)
-		free_irq(labibb->lab_vreg_irq, labibb);
-	if (labibb->ibb_vreg_irq)
-		free_irq(labibb->ibb_vreg_irq, labibb);
-#endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 	return rc;
 }
 
@@ -5578,10 +5591,6 @@ static int qpnp_labibb_regulator_remove(struct platform_device *pdev)
 
 		cancel_work_sync(&labibb->lab_vreg_ok_work);
 #ifdef CONFIG_SOMC_LCD_OCP_ENABLED
-		if (labibb->lab_vreg_irq)
-			free_irq(labibb->lab_vreg_irq, labibb);
-		if (labibb->ibb_vreg_irq)
-			free_irq(labibb->ibb_vreg_irq, labibb);
 		cancel_delayed_work_sync(&labibb_vreg_check.vreg_check_work);
 #endif /* CONFIG_SOMC_LCD_OCP_ENABLED */
 	}
