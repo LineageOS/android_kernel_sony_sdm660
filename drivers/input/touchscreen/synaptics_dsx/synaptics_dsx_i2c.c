@@ -40,23 +40,40 @@
 #include <linux/input.h>
 #include <linux/types.h>
 #include <linux/of_gpio.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/input/synaptics_dsx.h>
 #include "synaptics_dsx_core.h"
-#include "linux/moduleparam.h"
 
 #define SYN_I2C_RETRY_TIMES 10
-#define rd_msgs  1
 
-static unsigned char *wr_buf;
+struct synaptics_dsx_i2c_ctx {
+	struct platform_device *pdev;
+	struct synaptics_dsx_hw_interface hw_if;
+	struct synaptics_dsx_board_data *board_data;
+	u8 *wr_buf;
+	size_t wr_buf_size;
+	/*
+	 * Register address and page select bytes. The bus driver maps every
+	 * buffer of a transfer once the transfer no longer fits the QUP FIFO,
+	 * so these must never be placed on the stack.
+	 */
+	u8 *cmd_buf;
+};
 
-static struct synaptics_dsx_hw_interface hw_if;
+static struct synaptics_dsx_i2c_ctx *
+synaptics_rmi4_i2c_ctx(struct synaptics_rmi4_data *rmi4_data)
+{
+	struct i2c_client *client =
+		to_i2c_client(rmi4_data->pdev->dev.parent);
 
-static struct platform_device *synaptics_dsx_i2c_device;
-
+	return i2c_get_clientdata(client);
+}
 
 #ifdef CONFIG_OF
-static int parse_dt(struct device *dev, struct synaptics_dsx_board_data *bdata)
+static int parse_dt(struct device *dev, struct synaptics_dsx_board_data *bdata,
+		struct synaptics_dsx_hw_interface *hw_if)
 {
 	int retval;
 	u32 value;
@@ -64,9 +81,20 @@ static int parse_dt(struct device *dev, struct synaptics_dsx_board_data *bdata)
 	struct property *prop;
 	struct device_node *np = dev->of_node;
 
-	bdata->irq_gpio = of_get_named_gpio_flags(np,
-			"synaptics,irq-gpio", 0,
-			(enum of_gpio_flags *)&bdata->irq_flags);
+	hw_if->irq_gpiod = devm_gpiod_get_optional(dev, "irq", GPIOD_IN);
+	if (IS_ERR(hw_if->irq_gpiod))
+		return PTR_ERR(hw_if->irq_gpiod);
+
+	if (hw_if->irq_gpiod) {
+		bdata->irq_gpio = -1;
+		bdata->irq_flags = 0;
+	} else {
+		bdata->irq_gpio = of_get_named_gpio_flags(np,
+				"synaptics,irq-gpio", 0,
+				(enum of_gpio_flags *)&bdata->irq_flags);
+		if (bdata->irq_gpio == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+	}
 
 	retval = of_property_read_u32(np, "synaptics,irq-on-state",
 			&value);
@@ -87,17 +115,21 @@ static int parse_dt(struct device *dev, struct synaptics_dsx_board_data *bdata)
 	else
 		bdata->bus_reg_name = name;
 
+	hw_if->power_gpiod = devm_gpiod_get_optional(dev, "power",
+			GPIOD_OUT_LOW);
+	if (IS_ERR(hw_if->power_gpiod))
+		return PTR_ERR(hw_if->power_gpiod);
+
 	prop = of_find_property(np, "synaptics,power-gpio", NULL);
-	if (prop && prop->length) {
+	if (!hw_if->power_gpiod && prop && prop->length) {
 		bdata->power_gpio = of_get_named_gpio_flags(np,
 				"synaptics,power-gpio", 0, NULL);
+		if (bdata->power_gpio == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		retval = of_property_read_u32(np, "synaptics,power-on-state",
 				&value);
-		if (retval < 0) {
-			dev_err(dev, "%s: Unable to read synaptics,power-on-state property\n",
-					__func__);
+		if (retval < 0)
 			return retval;
-		}
 		bdata->power_on_state = value;
 	} else {
 		bdata->power_gpio = -1;
@@ -117,29 +149,31 @@ static int parse_dt(struct device *dev, struct synaptics_dsx_board_data *bdata)
 		bdata->power_delay_ms = 0;
 	}
 
+	hw_if->reset_gpiod = devm_gpiod_get_optional(dev, "reset",
+			GPIOD_OUT_LOW);
+	if (IS_ERR(hw_if->reset_gpiod))
+		return PTR_ERR(hw_if->reset_gpiod);
+
 	prop = of_find_property(np, "synaptics,reset-gpio", NULL);
-	if (prop && prop->length) {
+	if (!hw_if->reset_gpiod && prop && prop->length) {
 		bdata->reset_gpio = of_get_named_gpio_flags(np,
 				"synaptics,reset-gpio", 0, NULL);
+		if (bdata->reset_gpio == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		retval = of_property_read_u32(np, "synaptics,reset-on-state",
 				&value);
-		if (retval < 0) {
-			dev_err(dev, "%s: Unable to read synaptics,reset-on-state property\n",
-					__func__);
+		if (retval < 0)
 			return retval;
-		}
 		bdata->reset_on_state = value;
-		retval = of_property_read_u32(np, "synaptics,reset-active-ms",
-				&value);
-		if (retval < 0) {
-			dev_err(dev, "%s: Unable to read synaptics,reset-active-ms property\n",
-					__func__);
-			return retval;
-		}
-		bdata->reset_active_ms = value;
 	} else {
 		bdata->reset_gpio = -1;
 	}
+
+	retval = of_property_read_u32(np, "synaptics,reset-active-ms", &value);
+	if (retval < 0)
+		bdata->reset_active_ms = 20;
+	else
+		bdata->reset_active_ms = value;
 
 	prop = of_find_property(np, "synaptics,reset-delay-ms", NULL);
 	if (prop && prop->length) {
@@ -237,167 +271,139 @@ static int parse_dt(struct device *dev, struct synaptics_dsx_board_data *bdata)
 static int synaptics_rmi4_i2c_alloc_buf(struct synaptics_rmi4_data *rmi4_data,
 		unsigned int count)
 {
-	static unsigned int buf_size;
+	struct synaptics_dsx_i2c_ctx *ctx = synaptics_rmi4_i2c_ctx(rmi4_data);
+	u8 *new_buf;
 
-	if (count > buf_size) {
-		if (buf_size)
-			kfree(wr_buf);
-		wr_buf = kzalloc(count, GFP_KERNEL);
-		if (!wr_buf) {
-			dev_err(rmi4_data->pdev->dev.parent,
-					"%s: Failed to alloc mem for buffer\n",
-					__func__);
-			buf_size = 0;
-			return -ENOMEM;
-		}
-		buf_size = count;
-	}
+	if (!ctx)
+		return -ENODEV;
+	if (count <= ctx->wr_buf_size)
+		return 0;
 
+	new_buf = krealloc(ctx->wr_buf, count, GFP_KERNEL);
+	if (!new_buf)
+		return -ENOMEM;
+
+	ctx->wr_buf = new_buf;
+	ctx->wr_buf_size = count;
 	return 0;
 }
 
 static void synaptics_rmi4_i2c_check_addr(struct synaptics_rmi4_data *rmi4_data,
 		struct i2c_client *i2c)
 {
-	if (hw_if.board_data->ub_i2c_addr == -1)
+	struct synaptics_dsx_board_data *bdata = rmi4_data->hw_if->board_data;
+
+	if (bdata->ub_i2c_addr == -1)
 		return;
 
-	if (hw_if.board_data->i2c_addr == i2c->addr)
-		hw_if.board_data->i2c_addr = hw_if.board_data->ub_i2c_addr;
+	if (bdata->i2c_addr == i2c->addr)
+		bdata->i2c_addr = bdata->ub_i2c_addr;
 	else
-		hw_if.board_data->i2c_addr = i2c->addr;
+		bdata->i2c_addr = i2c->addr;
 }
 
 static int synaptics_rmi4_i2c_set_page(struct synaptics_rmi4_data *rmi4_data,
 		unsigned short addr)
 {
-	int retval = 0;
-	unsigned char retry;
-	unsigned char *buf = NULL;
-	unsigned char page;
+	int retval = -EIO;
+	unsigned int retry;
+	u8 page = (addr >> 8) & MASK_8BIT;
+	struct synaptics_dsx_i2c_ctx *ctx = synaptics_rmi4_i2c_ctx(rmi4_data);
 	struct i2c_client *i2c = to_i2c_client(rmi4_data->pdev->dev.parent);
-	struct i2c_msg msg[2];
+	struct i2c_msg msg;
 
-	buf = kcalloc(PAGE_SELECT_LEN, sizeof(char), GFP_KERNEL);
-	if (!buf) {
-		retval = -ENOMEM;
-		goto exit;
-	}
+	if (page == rmi4_data->current_page)
+		return 0;
+	if (!ctx)
+		return -ENODEV;
 
-	msg[0].addr = hw_if.board_data->i2c_addr;
-	msg[0].flags = 0;
-	msg[0].len = PAGE_SELECT_LEN;
-	msg[0].buf = buf;
+	ctx->cmd_buf[0] = MASK_8BIT;
+	ctx->cmd_buf[1] = page;
 
-	page = ((addr >> 8) & MASK_8BIT);
-	buf[0] = MASK_8BIT;
-	buf[1] = page;
+	msg.addr = rmi4_data->hw_if->board_data->i2c_addr;
+	msg.flags = 0;
+	msg.len = PAGE_SELECT_LEN;
+	msg.buf = ctx->cmd_buf;
 
-	if (page != rmi4_data->current_page) {
-		for (retry = 0; retry < SYN_I2C_RETRY_TIMES; retry++) {
-			if (i2c_transfer(i2c->adapter, &msg[0], 1) == 1) {
-				rmi4_data->current_page = page;
-				retval = PAGE_SELECT_LEN;
-				break;
-			}
-			dev_err(rmi4_data->pdev->dev.parent,
-					"%s: I2C retry %d\n",
-					__func__, retry + 1);
-			msleep(20);
-
-			if (retry == SYN_I2C_RETRY_TIMES / 2) {
-				synaptics_rmi4_i2c_check_addr(rmi4_data, i2c);
-				msg[0].addr = hw_if.board_data->i2c_addr;
-			}
+	for (retry = 0; retry < SYN_I2C_RETRY_TIMES; retry++) {
+		retval = i2c_transfer(i2c->adapter, &msg, 1);
+		if (retval == 1) {
+			rmi4_data->current_page = page;
+			return 0;
 		}
-	} else {
-		retval = PAGE_SELECT_LEN;
+
+		dev_dbg(rmi4_data->pdev->dev.parent,
+				"%s: page-select retry %u\n", __func__, retry + 1);
+		usleep_range(20000, 21000);
+
+		if (retry == SYN_I2C_RETRY_TIMES / 2) {
+			synaptics_rmi4_i2c_check_addr(rmi4_data, i2c);
+			msg.addr = rmi4_data->hw_if->board_data->i2c_addr;
+		}
 	}
 
-exit:
-	kfree(buf);
-	return retval;
+	dev_err_ratelimited(rmi4_data->pdev->dev.parent,
+			"%s: page-select retries exhausted\n", __func__);
+	return retval < 0 ? retval : -EIO;
 }
 
 static int synaptics_rmi4_i2c_read(struct synaptics_rmi4_data *rmi4_data,
 		unsigned short addr, unsigned char *data, unsigned int length)
 {
-	int retval = 0;
-	unsigned char retry;
-	unsigned char *buf = NULL;
-	unsigned char index = 0;
-	unsigned char xfer_msgs;
-	unsigned char remaining_msgs;
-	unsigned short i2c_addr;
-	unsigned short data_offset = 0;
-	unsigned int remaining_length = length;
+	int retval = -EIO;
+	unsigned int retry;
+	struct synaptics_dsx_i2c_ctx *ctx = synaptics_rmi4_i2c_ctx(rmi4_data);
 	struct i2c_client *i2c = to_i2c_client(rmi4_data->pdev->dev.parent);
-	struct i2c_adapter *adap = i2c->adapter;
-	struct i2c_msg msg[rd_msgs + 1];
+	struct i2c_msg msg[2];
+
+	if (!length)
+		return 0;
+	if (length > U16_MAX)
+		return -EINVAL;
+	if (!ctx)
+		return -ENODEV;
 
 	mutex_lock(&rmi4_data->rmi4_io_ctrl_mutex);
 
-	buf = kcalloc(1, sizeof(char), GFP_KERNEL);
-	if (!buf) {
-		retval = -ENOMEM;
-		goto exit;
-	}
-
 	retval = synaptics_rmi4_i2c_set_page(rmi4_data, addr);
-	if (retval != PAGE_SELECT_LEN) {
-		retval = -EIO;
-		goto exit;
-	}
+	if (retval < 0)
+		goto out_unlock;
 
-	msg[0].addr = hw_if.board_data->i2c_addr;
+	ctx->cmd_buf[0] = addr & MASK_8BIT;
+
+	msg[0].addr = rmi4_data->hw_if->board_data->i2c_addr;
 	msg[0].flags = 0;
 	msg[0].len = 1;
-	msg[0].buf = buf;
-	msg[rd_msgs].addr = hw_if.board_data->i2c_addr;
-	msg[rd_msgs].flags = I2C_M_RD;
-	msg[rd_msgs].len = (unsigned short)remaining_length;
-	msg[rd_msgs].buf = &data[data_offset];
+	msg[0].buf = ctx->cmd_buf;
+	msg[1].addr = msg[0].addr;
+	msg[1].flags = I2C_M_RD;
+	msg[1].len = length;
+	msg[1].buf = data;
 
-	buf[0] = addr & MASK_8BIT;
-
-	remaining_msgs = rd_msgs + 1;
-
-	while (remaining_msgs) {
-		xfer_msgs = remaining_msgs;
-		for (retry = 0; retry < SYN_I2C_RETRY_TIMES; retry++) {
-			retval = i2c_transfer(adap, &msg[index], xfer_msgs);
-			if (retval == xfer_msgs)
-				break;
-
-			dev_err(rmi4_data->pdev->dev.parent,
-					"%s: I2C retry %d\n",
-					__func__, retry + 1);
-			msleep(20);
-
-			if (retry == SYN_I2C_RETRY_TIMES / 2) {
-				synaptics_rmi4_i2c_check_addr(rmi4_data, i2c);
-				i2c_addr = hw_if.board_data->i2c_addr;
-				msg[0].addr = i2c_addr;
-				msg[rd_msgs].addr = i2c_addr;
-			}
+	for (retry = 0; retry < SYN_I2C_RETRY_TIMES; retry++) {
+		retval = i2c_transfer(i2c->adapter, msg, ARRAY_SIZE(msg));
+		if (retval == 2) {
+			retval = length;
+			goto out_unlock;
 		}
 
-		if (retry == SYN_I2C_RETRY_TIMES) {
-			dev_err(rmi4_data->pdev->dev.parent,
-					"%s: I2C read over retry limit\n",
-					__func__);
-			retval = -EIO;
-			goto exit;
-		}
+		dev_dbg(rmi4_data->pdev->dev.parent,
+				"%s: read retry %u\n", __func__, retry + 1);
+		usleep_range(20000, 21000);
 
-		remaining_msgs -= xfer_msgs;
-		index += xfer_msgs;
+		if (retry == SYN_I2C_RETRY_TIMES / 2) {
+			synaptics_rmi4_i2c_check_addr(rmi4_data, i2c);
+			msg[0].addr = rmi4_data->hw_if->board_data->i2c_addr;
+			msg[1].addr = msg[0].addr;
+		}
 	}
 
-	retval = length;
+	dev_err_ratelimited(rmi4_data->pdev->dev.parent,
+			"%s: read retries exhausted\n", __func__);
+	if (retval >= 0)
+		retval = -EIO;
 
-exit:
-	kfree(buf);
+out_unlock:
 	mutex_unlock(&rmi4_data->rmi4_io_ctrl_mutex);
 	return retval;
 }
@@ -405,63 +411,61 @@ exit:
 static int synaptics_rmi4_i2c_write(struct synaptics_rmi4_data *rmi4_data,
 		unsigned short addr, unsigned char *data, unsigned int length)
 {
-	int retval;
-	unsigned char retry;
+	int retval = -EIO;
+	unsigned int retry;
+	struct synaptics_dsx_i2c_ctx *ctx = synaptics_rmi4_i2c_ctx(rmi4_data);
 	struct i2c_client *i2c = to_i2c_client(rmi4_data->pdev->dev.parent);
-	struct i2c_msg msg[2];
+	struct i2c_msg msg;
+
+	if (!length)
+		return 0;
+	if (length >= U16_MAX)
+		return -EINVAL;
+	if (!ctx)
+		return -ENODEV;
 
 	mutex_lock(&rmi4_data->rmi4_io_ctrl_mutex);
 
 	retval = synaptics_rmi4_i2c_alloc_buf(rmi4_data, length + 1);
 	if (retval < 0)
-		goto exit;
+		goto out_unlock;
 
 	retval = synaptics_rmi4_i2c_set_page(rmi4_data, addr);
-	if (retval != PAGE_SELECT_LEN) {
-		retval = -EIO;
-		goto exit;
-	}
+	if (retval < 0)
+		goto out_unlock;
 
-	msg[0].addr = hw_if.board_data->i2c_addr;
-	msg[0].flags = 0;
-	msg[0].len = (unsigned short)(length + 1);
-	msg[0].buf = wr_buf;
+	ctx->wr_buf[0] = addr & MASK_8BIT;
+	memcpy(&ctx->wr_buf[1], data, length);
 
-	wr_buf[0] = addr & MASK_8BIT;
-	retval = secure_memcpy(&wr_buf[1], length, &data[0], length, length);
-	if (retval < 0) {
-		dev_err(rmi4_data->pdev->dev.parent,
-				"%s: Failed to copy data\n",
-				__func__);
-		goto exit;
-	}
+	msg.addr = rmi4_data->hw_if->board_data->i2c_addr;
+	msg.flags = 0;
+	msg.len = length + 1;
+	msg.buf = ctx->wr_buf;
 
 	for (retry = 0; retry < SYN_I2C_RETRY_TIMES; retry++) {
-		if (i2c_transfer(i2c->adapter, &msg[0], 1) == 1) {
+		retval = i2c_transfer(i2c->adapter, &msg, 1);
+		if (retval == 1) {
 			retval = length;
-			break;
+			goto out_unlock;
 		}
-		dev_err(rmi4_data->pdev->dev.parent,
-				"%s: I2C retry %d\n",
-				__func__, retry + 1);
-		msleep(20);
+
+		dev_dbg(rmi4_data->pdev->dev.parent,
+				"%s: write retry %u\n", __func__, retry + 1);
+		usleep_range(20000, 21000);
 
 		if (retry == SYN_I2C_RETRY_TIMES / 2) {
 			synaptics_rmi4_i2c_check_addr(rmi4_data, i2c);
-			msg[0].addr = hw_if.board_data->i2c_addr;
+			msg.addr = rmi4_data->hw_if->board_data->i2c_addr;
 		}
 	}
 
-	if (retry == SYN_I2C_RETRY_TIMES) {
-		dev_err(rmi4_data->pdev->dev.parent,
-				"%s: I2C write over retry limit\n",
-				__func__);
+	dev_err_ratelimited(rmi4_data->pdev->dev.parent,
+			"%s: write retries exhausted\n", __func__);
+	if (retval >= 0)
 		retval = -EIO;
-	}
 
-exit:
+out_unlock:
 	mutex_unlock(&rmi4_data->rmi4_io_ctrl_mutex);
-
 	return retval;
 }
 
@@ -471,6 +475,9 @@ static int check_dt(struct device_node *np)
 	int count;
 	struct device_node *node;
 	struct drm_panel *panel;
+
+	if (!np)
+		return 0;
 
 	count = of_count_phandle_with_args(np, "panel", NULL);
 	if (count <= 0)
@@ -587,95 +594,94 @@ static struct synaptics_dsx_bus_access bus_access = {
 #endif
 };
 
-static void synaptics_rmi4_i2c_dev_release(struct device *dev)
-{
-	kfree(synaptics_dsx_i2c_device);
-}
-
 static int synaptics_rmi4_i2c_probe(struct i2c_client *client,
 		const struct i2c_device_id *dev_id)
 {
 	int retval;
 	struct device_node *dp = client->dev.of_node;
+	struct synaptics_dsx_i2c_ctx *ctx;
 
 	if (check_dt(dp)) {
 		if (!check_default_tp(dp, "qcom,i2c-touch-active"))
-			retval = -EPROBE_DEFER;
-		else
-			retval = -ENODEV;
-
-		return retval;
+			return -EPROBE_DEFER;
+		return -ENODEV;
 	}
 
-	if (!i2c_check_functionality(client->adapter,
-			I2C_FUNC_SMBUS_BYTE_DATA)) {
-		dev_err(&client->dev,
-				"%s: SMBus byte data commands not supported by host\n",
-				__func__);
-		return -EIO;
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
+		dev_err(&client->dev, "adapter does not support plain I2C transfers\n");
+		return -EOPNOTSUPP;
 	}
 
-	synaptics_dsx_i2c_device = kzalloc(
-			sizeof(struct platform_device),
-			GFP_KERNEL);
-	if (!synaptics_dsx_i2c_device) {
-		dev_err(&client->dev,
-				"%s: Failed to allocate memory for synaptics_dsx_i2c_device\n",
-				__func__);
+	ctx = devm_kzalloc(&client->dev, sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
 		return -ENOMEM;
-	}
+
+	ctx->cmd_buf = devm_kzalloc(&client->dev, PAGE_SELECT_LEN, GFP_KERNEL);
+	if (!ctx->cmd_buf)
+		return -ENOMEM;
+
+	ctx->board_data = devm_kzalloc(&client->dev,
+			sizeof(*ctx->board_data), GFP_KERNEL);
+	if (!ctx->board_data)
+		return -ENOMEM;
+
+	ctx->board_data->cap_button_map = devm_kzalloc(&client->dev,
+			sizeof(*ctx->board_data->cap_button_map), GFP_KERNEL);
+	ctx->board_data->vir_button_map = devm_kzalloc(&client->dev,
+			sizeof(*ctx->board_data->vir_button_map), GFP_KERNEL);
+	if (!ctx->board_data->cap_button_map || !ctx->board_data->vir_button_map)
+		return -ENOMEM;
 
 #ifdef CONFIG_OF
 	if (client->dev.of_node) {
-		hw_if.board_data = devm_kzalloc(&client->dev,
-				sizeof(struct synaptics_dsx_board_data),
-				GFP_KERNEL);
-		if (!hw_if.board_data) {
-			dev_err(&client->dev,
-					"%s: Failed to allocate memory for board data\n",
-					__func__);
-			return -ENOMEM;
-		}
-		hw_if.board_data->cap_button_map = devm_kzalloc(&client->dev,
-				sizeof(struct synaptics_dsx_button_map),
-				GFP_KERNEL);
-		if (!hw_if.board_data->cap_button_map) {
-			dev_err(&client->dev,
-					"%s: Failed to allocate memory for 0D button map\n",
-					__func__);
-			return -ENOMEM;
-		}
-		hw_if.board_data->vir_button_map = devm_kzalloc(&client->dev,
-				sizeof(struct synaptics_dsx_button_map),
-				GFP_KERNEL);
-		if (!hw_if.board_data->vir_button_map) {
-			dev_err(&client->dev,
-					"%s: Failed to allocate memory for virtual button map\n",
-					__func__);
-			return -ENOMEM;
-		}
-		parse_dt(&client->dev, hw_if.board_data);
+		retval = parse_dt(&client->dev, ctx->board_data, &ctx->hw_if);
+		if (retval)
+			return retval;
 	}
 #else
-	hw_if.board_data = client->dev.platform_data;
+	if (!client->dev.platform_data)
+		return -EINVAL;
+	memcpy(ctx->board_data, client->dev.platform_data,
+			sizeof(*ctx->board_data));
 #endif
 
-	hw_if.bus_access = &bus_access;
-	hw_if.board_data->i2c_addr = client->addr;
+	ctx->hw_if.board_data = ctx->board_data;
+	ctx->hw_if.bus_access = &bus_access;
+	ctx->board_data->i2c_addr = client->addr;
 
-	synaptics_dsx_i2c_device->name = PLATFORM_DRIVER_NAME;
-	synaptics_dsx_i2c_device->id = 0;
-	synaptics_dsx_i2c_device->num_resources = 0;
-	synaptics_dsx_i2c_device->dev.parent = &client->dev;
-	synaptics_dsx_i2c_device->dev.platform_data = &hw_if;
-	synaptics_dsx_i2c_device->dev.release = synaptics_rmi4_i2c_dev_release;
+	if (client->irq > 0) {
+		ctx->hw_if.irq = client->irq;
+		ctx->hw_if.irq_flags = 0;
+	} else if (ctx->hw_if.irq_gpiod) {
+		ctx->hw_if.irq = gpiod_to_irq(ctx->hw_if.irq_gpiod);
+		if (ctx->hw_if.irq < 0)
+			return ctx->hw_if.irq;
+		ctx->hw_if.irq_flags = ctx->board_data->irq_on_state ?
+				IRQF_TRIGGER_RISING : IRQF_TRIGGER_FALLING;
+	} else if (gpio_is_valid(ctx->board_data->irq_gpio)) {
+		ctx->hw_if.irq = gpio_to_irq(ctx->board_data->irq_gpio);
+		if (ctx->hw_if.irq < 0)
+			return ctx->hw_if.irq;
+		ctx->hw_if.irq_flags = ctx->board_data->irq_on_state ?
+				IRQF_TRIGGER_RISING : IRQF_TRIGGER_FALLING;
+	} else {
+		return -EINVAL;
+	}
 
-	retval = platform_device_register(synaptics_dsx_i2c_device);
+	ctx->pdev = platform_device_alloc(PLATFORM_DRIVER_NAME, PLATFORM_DEVID_AUTO);
+	if (!ctx->pdev)
+		return -ENOMEM;
+
+	ctx->pdev->dev.parent = &client->dev;
+	ctx->pdev->dev.platform_data = &ctx->hw_if;
+	i2c_set_clientdata(client, ctx);
+
+	retval = platform_device_add(ctx->pdev);
 	if (retval) {
-		dev_err(&client->dev,
-				"%s: Failed to register platform device\n",
-				__func__);
-		return -ENODEV;
+		platform_device_put(ctx->pdev);
+		ctx->pdev = NULL;
+		i2c_set_clientdata(client, NULL);
+		return retval;
 	}
 
 	return 0;
@@ -683,8 +689,17 @@ static int synaptics_rmi4_i2c_probe(struct i2c_client *client,
 
 static int synaptics_rmi4_i2c_remove(struct i2c_client *client)
 {
-	platform_device_unregister(synaptics_dsx_i2c_device);
+	struct synaptics_dsx_i2c_ctx *ctx = i2c_get_clientdata(client);
 
+	if (!ctx)
+		return 0;
+
+	if (ctx->pdev)
+		platform_device_unregister(ctx->pdev);
+	kfree(ctx->wr_buf);
+	ctx->wr_buf = NULL;
+	ctx->wr_buf_size = 0;
+	i2c_set_clientdata(client, NULL);
 	return 0;
 }
 
@@ -725,8 +740,6 @@ EXPORT_SYMBOL(synaptics_rmi4_bus_init);
 
 void synaptics_rmi4_bus_exit(void)
 {
-	kfree(wr_buf);
-
 	i2c_del_driver(&synaptics_rmi4_i2c_driver);
 }
 EXPORT_SYMBOL(synaptics_rmi4_bus_exit);

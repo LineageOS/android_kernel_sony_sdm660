@@ -40,7 +40,7 @@
 #define SYNAPTICS_DSX_DRIVER_PRODUCT (SYNAPTICS_DS4 | SYNAPTICS_DS5)
 #define SYNAPTICS_DSX_DRIVER_VERSION 0x2070
 
-#include <linux/version.h>
+#include <linux/gpio/consumer.h>
 #ifdef CONFIG_FB
 #include <linux/notifier.h>
 #include <linux/fb.h>
@@ -58,19 +58,7 @@
 #include <linux/clk.h>
 #endif
 
-#if (LINUX_VERSION_CODE > KERNEL_VERSION(2, 6, 38))
-#define KERNEL_ABOVE_2_6_38
-#endif
-
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 0))
-#define KERNEL_ABOVE_3_6
-#endif
-
-#ifdef KERNEL_ABOVE_2_6_38
 #define sstrtoul(...) kstrtoul(__VA_ARGS__)
-#else
-#define sstrtoul(...) strict_strtoul(__VA_ARGS__)
-#endif
 
 #define PDT_PROPS (0X00EF)
 #define PDT_START (0x00E9)
@@ -321,10 +309,8 @@ struct synaptics_rmi4_f01_device_status {
  * @rmi4_exp_init_mutex: mutex for expansion function module initialization
  * @rmi4_irq_enable_mutex: mutex for enabling/disabling interrupt
  * @rb_work: work for rebuilding input device
- * @rb_workqueue: workqueue for rebuilding input device
  * @fb_notifier: framebuffer notifier client
  * @reset_work: work for issuing reset after display framebuffer ready
- * @reset_workqueue: workqueue for issuing reset after display framebuffer ready
  * @early_suspend: early suspend power management
  * @current_page: current RMI page for register access
  * @button_0d_enabled: switch for enabling 0d button support
@@ -373,6 +359,8 @@ struct synaptics_rmi4_f01_device_status {
  */
 struct synaptics_rmi4_data {
 	bool initialized;
+	bool removing;
+	bool probe_failed;
 	struct platform_device *pdev;
 	struct input_dev *input_dev;
 	struct input_dev *stylus_dev;
@@ -390,9 +378,7 @@ struct synaptics_rmi4_data {
 	struct mutex rmi4_exp_init_mutex;
 	struct mutex rmi4_irq_enable_mutex;
 	struct delayed_work rb_work;
-	struct workqueue_struct *rb_workqueue;
 	struct work_struct rmi4_probe_work;
-	struct workqueue_struct *rmi4_probe_wq;
 	struct completion drm_init_done;
 	struct pinctrl *ts_pinctrl;
 	struct pinctrl_state *pinctrl_state_active;
@@ -400,7 +386,6 @@ struct synaptics_rmi4_data {
 	struct pinctrl_state *pinctrl_state_release;
 	struct notifier_block fb_notifier;
 	struct work_struct reset_work;
-	struct workqueue_struct *reset_workqueue;
 #ifdef CONFIG_HAS_EARLYSUSPEND
 	struct early_suspend early_suspend;
 #endif
@@ -435,6 +420,8 @@ struct synaptics_rmi4_data {
 	int vdd_status;
 	bool flash_prog_mode;
 	bool irq_enabled;
+	bool irq_requested;
+	bool irq_wake_enabled;
 	bool fingers_on_2d;
 	bool suspend;
 	bool sensor_sleep;
@@ -452,6 +439,7 @@ struct synaptics_rmi4_data {
 			bool rebuild);
 	int (*irq_enable)(struct synaptics_rmi4_data *rmi4_data, bool enable,
 			bool attn_only);
+	int (*set_irq_wake)(struct synaptics_rmi4_data *rmi4_data, bool enable);
 	int (*sleep_enable)(struct synaptics_rmi4_data *rmi4_data,
 			bool enable);
 	void (*report_touch)(struct synaptics_rmi4_data *rmi4_data,
@@ -482,6 +470,11 @@ struct synaptics_dsx_bus_access {
 struct synaptics_dsx_hw_interface {
 	struct synaptics_dsx_board_data *board_data;
 	const struct synaptics_dsx_bus_access *bus_access;
+	struct gpio_desc *irq_gpiod;
+	struct gpio_desc *power_gpiod;
+	struct gpio_desc *reset_gpiod;
+	int irq;
+	unsigned long irq_flags;
 	int (*bl_hw_init)(struct synaptics_rmi4_data *rmi4_data);
 	int (*ui_hw_init)(struct synaptics_rmi4_data *rmi4_data);
 };
@@ -509,23 +502,11 @@ void synaptics_rmi4_new_function(struct synaptics_rmi4_exp_fn *exp_fn_module,
 
 int synaptics_fw_updater(const unsigned char *fw_data);
 
-static inline int synaptics_rmi4_reg_read(
-		struct synaptics_rmi4_data *rmi4_data,
-		unsigned short addr,
-		unsigned char *data,
-		unsigned int len)
-{
-	return rmi4_data->hw_if->bus_access->read(rmi4_data, addr, data, len);
-}
+int synaptics_rmi4_reg_read(struct synaptics_rmi4_data *rmi4_data,
+		unsigned short addr, unsigned char *data, unsigned int len);
 
-static inline int synaptics_rmi4_reg_write(
-		struct synaptics_rmi4_data *rmi4_data,
-		unsigned short addr,
-		unsigned char *data,
-		unsigned int len)
-{
-	return rmi4_data->hw_if->bus_access->write(rmi4_data, addr, data, len);
-}
+int synaptics_rmi4_reg_write(struct synaptics_rmi4_data *rmi4_data,
+		unsigned short addr, unsigned char *data, unsigned int len);
 
 static inline int synaptics_rmi4_bus_get(struct synaptics_rmi4_data *rmi4_data)
 {

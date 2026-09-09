@@ -490,7 +490,7 @@ static ssize_t udg_sysfs_engine_enable_store(struct device *dev,
 	bool enable;
 	unsigned int input;
 
-	if (kstrtouint(buf, 10, &input) != 1)
+	if (kstrtouint(buf, 10, &input))
 		return -EINVAL;
 
 	if (input == 1)
@@ -514,7 +514,7 @@ static ssize_t udg_sysfs_detection_enable_store(struct device *dev,
 	bool enable;
 	unsigned int input;
 
-	if (kstrtouint(buf, 10, &input) != 1)
+	if (kstrtouint(buf, 10, &input))
 		return -EINVAL;
 
 	if (input == 1)
@@ -554,7 +554,7 @@ static ssize_t udg_sysfs_registration_enable_store(struct device *dev,
 	struct synaptics_rmi4_f12_control_41 control_41;
 	struct synaptics_rmi4_data *rmi4_data = udg->rmi4_data;
 
-	if (kstrtouint(buf, 10, &input) != 1)
+	if (kstrtouint(buf, 10, &input))
 		return -EINVAL;
 
 	if (input == 1)
@@ -633,7 +633,7 @@ static ssize_t udg_sysfs_registration_begin_store(struct device *dev,
 	struct synaptics_rmi4_f12_control_41 control_41;
 	struct synaptics_rmi4_data *rmi4_data = udg->rmi4_data;
 
-	if (kstrtouint(buf, 10, &input) != 1)
+	if (kstrtouint(buf, 10, &input))
 		return -EINVAL;
 
 	if (input == 1)
@@ -821,7 +821,7 @@ static ssize_t udg_sysfs_template_clear_store(struct device *dev,
 	const char cmd[] = {'0', 0};
 	struct synaptics_rmi4_data *rmi4_data = udg->rmi4_data;
 
-	if (kstrtouint(buf, 10, &input) != 1)
+	if (kstrtouint(buf, 10, &input))
 		return -EINVAL;
 
 	if (input != 1)
@@ -1961,7 +1961,7 @@ static int synaptics_rmi4_udg_init(struct synaptics_rmi4_data *rmi4_data)
 	int retval;
 	unsigned char ii;
 	unsigned char size;
-	unsigned char attr_count;
+	int attr_count;
 	unsigned char param_count;
 
 	if (udg) {
@@ -2219,7 +2219,7 @@ static void synaptics_rmi4_udg_e_suspend(struct synaptics_rmi4_data *rmi4_data)
 
 	rmi4_data->sleep_enable(rmi4_data, false);
 	rmi4_data->irq_enable(rmi4_data, true, false);
-	enable_irq_wake(rmi4_data->irq);
+	rmi4_data->set_irq_wake(rmi4_data, true);
 
 	udg_engine_enable(true);
 	udg_detection_enable(true);
@@ -2232,7 +2232,7 @@ static void synaptics_rmi4_udg_suspend(struct synaptics_rmi4_data *rmi4_data)
 
 	rmi4_data->sleep_enable(rmi4_data, false);
 	rmi4_data->irq_enable(rmi4_data, true, false);
-	enable_irq_wake(rmi4_data->irq);
+	rmi4_data->set_irq_wake(rmi4_data, true);
 
 	udg_engine_enable(true);
 	udg_detection_enable(true);
@@ -2243,7 +2243,7 @@ static void synaptics_rmi4_udg_resume(struct synaptics_rmi4_data *rmi4_data)
 	if (!udg)
 		return;
 
-	disable_irq_wake(rmi4_data->irq);
+	rmi4_data->set_irq_wake(rmi4_data, false);
 	udg_detection_enable(false);
 }
 
@@ -2252,7 +2252,7 @@ static void synaptics_rmi4_udg_l_resume(struct synaptics_rmi4_data *rmi4_data)
 	if (!udg)
 		return;
 
-	disable_irq_wake(rmi4_data->irq);
+	rmi4_data->set_irq_wake(rmi4_data, false);
 	udg_detection_enable(false);
 }
 

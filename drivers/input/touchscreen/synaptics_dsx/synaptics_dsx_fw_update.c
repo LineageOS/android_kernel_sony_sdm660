@@ -752,7 +752,6 @@ struct synaptics_rmi4_fwu_handle {
 	struct synaptics_rmi4_fn_desc f34_fd;
 	struct synaptics_rmi4_fn_desc f35_fd;
 	struct synaptics_rmi4_data *rmi4_data;
-	struct workqueue_struct *fwu_workqueue;
 	struct work_struct fwu_work;
 };
 
@@ -5098,7 +5097,7 @@ static ssize_t fwu_sysfs_do_recovery_store(struct device *dev,
 	if (!mutex_trylock(&fwu_sysfs_mutex))
 		return -EBUSY;
 
-	if (kstrtouint(buf, 10, &input) != 1) {
+	if (kstrtouint(buf, 10, &input)) {
 		retval = -EINVAL;
 		goto exit;
 	}
@@ -5146,7 +5145,7 @@ static ssize_t fwu_sysfs_do_reflash_store(struct device *dev,
 	if (!mutex_trylock(&fwu_sysfs_mutex))
 		return -EBUSY;
 
-	if (kstrtouint(buf, 10, &input) != 1) {
+	if (kstrtouint(buf, 10, &input)) {
 		retval = -EINVAL;
 		goto exit;
 	}
@@ -5209,7 +5208,7 @@ static ssize_t fwu_sysfs_write_config_store(struct device *dev,
 	if (!mutex_trylock(&fwu_sysfs_mutex))
 		return -EBUSY;
 
-	if (kstrtouint(buf, 10, &input) != 1) {
+	if (kstrtouint(buf, 10, &input)) {
 		retval = -EINVAL;
 		goto exit;
 	}
@@ -5259,7 +5258,7 @@ static ssize_t fwu_sysfs_read_config_store(struct device *dev,
 	unsigned int input;
 	struct synaptics_rmi4_data *rmi4_data = fwu->rmi4_data;
 
-	if (kstrtouint(buf, 10, &input) != 1)
+	if (kstrtouint(buf, 10, &input))
 		return -EINVAL;
 
 	if (input != 1)
@@ -5497,7 +5496,7 @@ static ssize_t fwu_sysfs_write_guest_code_store(struct device *dev,
 	if (!mutex_trylock(&fwu_sysfs_mutex))
 		return -EBUSY;
 
-	if (kstrtouint(buf, 10, &input) != 1) {
+	if (kstrtouint(buf, 10, &input)) {
 		retval = -EINVAL;
 		goto exit;
 	}
@@ -5546,15 +5545,19 @@ static ssize_t fwu_sysfs_read_lockdown_code_show(struct device *dev,
 {
 	unsigned short lockdown_data_size;
 	unsigned char *lockdown_data;
-	char ld_val[2];
-	int retval = 0;
-	int i = 0;
+	ssize_t len = 0;
+	int i;
 
 	if (!mutex_trylock(&fwu_sysfs_mutex))
 		return -EBUSY;
 
 	lockdown_data_size = fwu->blkcount.tddi_lockdown_data * fwu->block_size;
-	lockdown_data = kzalloc(lockdown_data_size, GFP_KERNEL);
+	if (!lockdown_data_size || lockdown_data_size > (PAGE_SIZE - 2) / 2) {
+		mutex_unlock(&fwu_sysfs_mutex);
+		return -EOVERFLOW;
+	}
+
+	lockdown_data = kmalloc(lockdown_data_size, GFP_KERNEL);
 	if (!lockdown_data) {
 		mutex_unlock(&fwu_sysfs_mutex);
 		return -ENOMEM;
@@ -5563,62 +5566,51 @@ static ssize_t fwu_sysfs_read_lockdown_code_show(struct device *dev,
 	if (get_tddi_lockdown_data(lockdown_data, lockdown_data_size) < 0) {
 		kfree(lockdown_data);
 		mutex_unlock(&fwu_sysfs_mutex);
-		return -EINVAL;
+		return -EIO;
 	}
 
-	for (i = 0; i < lockdown_data_size; i++) {
-		retval += snprintf(ld_val, PAGE_SIZE, "%02x",
-				*(lockdown_data + i));
-		strlcat(buf, ld_val, lockdown_data_size);
-	}
-	*(buf + retval) = '\n';
+	for (i = 0; i < lockdown_data_size; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%02x", lockdown_data[i]);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+
 	kfree(lockdown_data);
 	mutex_unlock(&fwu_sysfs_mutex);
-	return retval + 1;
+	return len;
 }
 
 static ssize_t fwu_sysfs_write_lockdown_code_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
-	unsigned short lockdown_data_size = (count - 1) / 2;
+	size_t hex_len = count;
+	size_t lockdown_data_size;
 	unsigned char *lockdown_data;
-	unsigned char temp[2];
-	int ld_val;
-	int i = 0;
+	int retval;
 
-	for (i = 0; i < (count - 1); i++) {
-		if (((*buf >= '0') && (*buf <= '9')) ||
-				(('a' < *buf) && (*buf > 'f')) ||
-				(('A' < *buf) && (*buf > 'F')))
-			continue;
-		else
-			return -EINVAL;
-	}
-
-	if (count % 2 != 1)
+	if (hex_len && buf[hex_len - 1] == '\n')
+		hex_len--;
+	if (!hex_len || (hex_len & 1))
 		return -EINVAL;
 
-	lockdown_data = kzalloc(lockdown_data_size, GFP_KERNEL);
+	lockdown_data_size = hex_len / 2;
+	lockdown_data = kmalloc(lockdown_data_size, GFP_KERNEL);
 	if (!lockdown_data)
 		return -ENOMEM;
 
-	for (i = 0; i < lockdown_data_size; i++) {
-		memcpy(temp, (buf + 2 * i), sizeof(temp));
-		if (kstrtoint(temp, 16, &ld_val) == 1)
-			*(lockdown_data + i) = ld_val & 0xff;
-	}
-
-	if (!mutex_trylock(&fwu_sysfs_mutex))
-		return -EBUSY;
-
-	if (set_tddi_lockdown_data(lockdown_data, lockdown_data_size) < 0) {
+	retval = hex2bin(lockdown_data, buf, lockdown_data_size);
+	if (retval) {
 		kfree(lockdown_data);
-		mutex_unlock(&fwu_sysfs_mutex);
 		return -EINVAL;
 	}
-	kfree(lockdown_data);
+
+	if (!mutex_trylock(&fwu_sysfs_mutex)) {
+		kfree(lockdown_data);
+		return -EBUSY;
+	}
+
+	retval = set_tddi_lockdown_data(lockdown_data, lockdown_data_size);
 	mutex_unlock(&fwu_sysfs_mutex);
-	return count;
+	kfree(lockdown_data);
+	return retval < 0 ? retval : count;
 }
 #endif
 #endif
@@ -5637,7 +5629,7 @@ static void synaptics_rmi4_fwu_attn(struct synaptics_rmi4_data *rmi4_data,
 static int synaptics_rmi4_fwu_init(struct synaptics_rmi4_data *rmi4_data)
 {
 	int retval;
-	unsigned char attr_count;
+	int attr_count;
 	struct pdt_properties *pdt_props = NULL;
 
 	if (fwu) {
@@ -5712,10 +5704,8 @@ static int synaptics_rmi4_fwu_init(struct synaptics_rmi4_data *rmi4_data)
 	fwu->initialized = true;
 
 #ifdef DO_STARTUP_FW_UPDATE
-	fwu->fwu_workqueue = create_singlethread_workqueue("fwu_workqueue");
 	INIT_WORK(&fwu->fwu_work, fwu_startup_fw_update_work);
-	queue_work(fwu->fwu_workqueue,
-			&fwu->fwu_work);
+	queue_work(system_long_wq, &fwu->fwu_work);
 #endif
 
 #ifdef F51_DISCRETE_FORCE
@@ -5779,15 +5769,13 @@ exit:
 
 static void synaptics_rmi4_fwu_remove(struct synaptics_rmi4_data *rmi4_data)
 {
-	unsigned char attr_count;
+	int attr_count;
 
 	if (!fwu)
 		goto exit;
 
 #ifdef DO_STARTUP_FW_UPDATE
 	cancel_work_sync(&fwu->fwu_work);
-	flush_workqueue(fwu->fwu_workqueue);
-	destroy_workqueue(fwu->fwu_workqueue);
 #endif
 
 #ifdef F51_DISCRETE_FORCE

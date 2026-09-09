@@ -127,7 +127,7 @@ static ssize_t video_sysfs_dcs_write_store(struct device *dev,
 	int retval;
 	unsigned int input;
 
-	if (kstrtouint(buf, 16, &input) != 1)
+	if (kstrtouint(buf, 16, &input))
 		return -EINVAL;
 
 	retval = video_send_dcs_command((unsigned char)input);
@@ -142,7 +142,7 @@ static ssize_t video_sysfs_param_store(struct device *dev,
 {
 	unsigned int input;
 
-	if (kstrtouint(buf, 16, &input) != 1)
+	if (kstrtouint(buf, 16, &input))
 		return -EINVAL;
 
 	video->param = (unsigned char)input;
@@ -229,7 +229,7 @@ f38_found:
 static int synaptics_rmi4_video_init(struct synaptics_rmi4_data *rmi4_data)
 {
 	int retval;
-	unsigned char attr_count;
+	int attr_count;
 
 	if (video) {
 		dev_dbg(rmi4_data->pdev->dev.parent,
@@ -296,7 +296,7 @@ exit:
 
 static void synaptics_rmi4_video_remove(struct synaptics_rmi4_data *rmi4_data)
 {
-	unsigned char attr_count;
+	int attr_count;
 
 	if (!video)
 		goto exit;

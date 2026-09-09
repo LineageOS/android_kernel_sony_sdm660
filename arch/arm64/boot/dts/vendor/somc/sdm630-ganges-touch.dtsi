@@ -10,6 +10,8 @@
  * GNU General Public License for more details.
  */
 
+#include <dt-bindings/gpio/gpio.h>
+
 &i2c_1 {
 	status = "okay";
 
@@ -22,8 +24,8 @@
 		pinctrl-0 = <&ts_int_active &ts_lcd_id_active>;
 		pinctrl-1 = <&ts_int_suspend &ts_lcd_id_suspend>;
 		synaptics,ub-i2c-addr = <0x20>;
-		/* IRQF_ONESHOT | IRQF_TRIGGER_LOW */
-		synaptics,irq-gpio = <&tlmm 45 0x2008>;
+		/* DSX irq-on-state is the raw electrical level (active low). */
+		irq-gpios = <&tlmm 45 GPIO_ACTIVE_HIGH>;
 		synaptics,irq-on-state = <0>;
 		synaptics,power-delay-ms = <200>;
 		synaptics,reset-delay-ms = <200>;

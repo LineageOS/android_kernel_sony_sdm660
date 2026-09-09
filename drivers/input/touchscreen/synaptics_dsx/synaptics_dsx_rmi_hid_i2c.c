@@ -855,12 +855,9 @@ static int synaptics_rmi4_i2c_probe(struct i2c_client *client,
 {
 	int retval;
 
-	if (!i2c_check_functionality(client->adapter,
-			I2C_FUNC_SMBUS_BYTE_DATA)) {
-		dev_err(&client->dev,
-				"%s: SMBus byte data commands not supported by host\n",
-				__func__);
-		return -EIO;
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
+		dev_err(&client->dev, "adapter does not support plain I2C transfers\n");
+		return -EOPNOTSUPP;
 	}
 
 	synaptics_dsx_i2c_device = kzalloc(
@@ -902,13 +899,27 @@ static int synaptics_rmi4_i2c_probe(struct i2c_client *client,
 					__func__);
 			return -ENOMEM;
 		}
-		parse_dt(&client->dev, hw_if.board_data);
+		retval = parse_dt(&client->dev, hw_if.board_data);
+		if (retval)
+			return retval;
 	}
 #else
 	hw_if.board_data = client->dev.platform_data;
 #endif
 
 	hw_if.bus_access = &bus_access;
+	if (client->irq > 0) {
+		hw_if.irq = client->irq;
+		hw_if.irq_flags = 0;
+	} else if (gpio_is_valid(hw_if.board_data->irq_gpio)) {
+		hw_if.irq = gpio_to_irq(hw_if.board_data->irq_gpio);
+		if (hw_if.irq < 0)
+			return hw_if.irq;
+		hw_if.irq_flags = hw_if.board_data->irq_on_state ?
+				IRQF_TRIGGER_RISING : IRQF_TRIGGER_FALLING;
+	} else {
+		return -EINVAL;
+	}
 	hw_if.bl_hw_init = switch_to_rmi;
 	hw_if.ui_hw_init = hid_i2c_init;
 

@@ -3,140 +3,81 @@
 #
 menuconfig TOUCHSCREEN_SYNAPTICS_DSX
 	bool "Synaptics DSX touchscreen"
+	default n
 	help
-	  Say Y here if you have a Synaptics DSX touchscreen connected
-	  to your system.
-
-	  If unsure, say N.
+	  Enable the Synaptics DSX/RMI4 touchscreen stack.
 
 if TOUCHSCREEN_SYNAPTICS_DSX
 
+config TOUCHSCREEN_SYNAPTICS_DSX_CORE
+	tristate "Synaptics DSX core"
+	depends on INPUT
+	default y
+	help
+	  Core RMI4 touch support. The selected transport is linked into the
+	  same module so built-in and modular configurations behave identically.
+
+if TOUCHSCREEN_SYNAPTICS_DSX_CORE
+
 choice
+	prompt "Synaptics DSX transport"
 	default TOUCHSCREEN_SYNAPTICS_DSX_I2C
-	prompt "Synaptics DSX bus interface"
+
 config TOUCHSCREEN_SYNAPTICS_DSX_I2C
 	bool "RMI over I2C"
 	depends on I2C
+
 config TOUCHSCREEN_SYNAPTICS_DSX_SPI
 	bool "RMI over SPI"
 	depends on SPI_MASTER
+
 config TOUCHSCREEN_SYNAPTICS_DSX_RMI_HID_I2C
-	bool "HID over I2C"
+	bool "RMI over HID-I2C"
 	depends on I2C
+
 endchoice
 
-config TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	tristate "Synaptics DSX core driver module"
-	depends on I2C || SPI_MASTER
-	default y
-	help
-	  Say Y here to enable basic touch reporting functionality.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_core.
-
-config TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV
-	tristate "Synaptics DSX RMI device module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	default y
-	help
-	  Say Y here to enable support for direct RMI register access.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_rmi_dev.
-
 config TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE
-	tristate "Synaptics DSX firmware update module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
+	tristate "Firmware update support"
 	default y
 	help
-	  Say Y here to enable support for doing firmware update.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_fw_update.
+	  Enable the normal Synaptics firmware updater.
 
 config TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE_EXTRA_SYSFS
-	bool "Synaptics DSX firmware update sysfs attributes"
+	bool "Development firmware-update sysfs controls"
 	depends on TOUCHSCREEN_SYNAPTICS_DSX_FW_UPDATE
-	default y
+	default n
 	help
-	  Say Y here to enable support for sysfs attributes for
-	  performing firmware update in a development environment.
-	  This does not affect the core or other subsystem attributes.
+	  Extra firmware flashing controls intended for development/factory use.
 
-	  If unsure, say N.
+config TOUCHSCREEN_SYNAPTICS_DSX_RMI_DEV
+	tristate "Raw RMI register interface"
+	default n
+	help
+	  Expose direct RMI register access. This is a factory/development
+	  interface and should normally be disabled in production kernels.
 
 config TOUCHSCREEN_SYNAPTICS_DSX_TEST_REPORTING
-	tristate "Synaptics DSX test reporting module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	default y
+	tristate "F54 production-test reporting"
+	default n
 	help
-	  Say Y here to enable support for retrieving production test reports.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_test_reporting.
+	  Factory production-test and raw report interface. Disable in normal ROMs.
 
 config TOUCHSCREEN_SYNAPTICS_DSX_PROXIMITY
-	tristate "Synaptics DSX proximity module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	help
-	  Say Y here to enable support for proximity functionality.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_proximity.
+	tristate "Proximity expansion"
+	default n
 
 config TOUCHSCREEN_SYNAPTICS_DSX_ACTIVE_PEN
-	tristate "Synaptics DSX active pen module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	help
-	  Say Y here to enable support for active pen functionality.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_active_pen.
+	tristate "Active pen expansion"
+	default n
 
 config TOUCHSCREEN_SYNAPTICS_DSX_GESTURE
-	tristate "Synaptics DSX user defined gesture module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	help
-	  Say Y here to enable support for user defined gesture functionality.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_gesture.
+	tristate "User-defined gesture expansion"
+	default n
 
 config TOUCHSCREEN_SYNAPTICS_DSX_VIDEO
-	tristate "Synaptics DSX video module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	help
-	  Say Y here to enable support for video communication functionality.
+	tristate "Video/diagnostic expansion"
+	default n
 
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_video.
-
-config TOUCHSCREEN_SYNAPTICS_DSX_DEBUG
-	tristate "Synaptics DSX debug module"
-	depends on TOUCHSCREEN_SYNAPTICS_DSX_CORE
-	help
-	  Say Y here to enable support for firmware debug functionality.
-
-	  If unsure, say N.
-
-	  To compile this driver as a module, choose M here: the
-	  module will be called synaptics_dsx_debug.
-
-endif
+endif # TOUCHSCREEN_SYNAPTICS_DSX_CORE
+endif # TOUCHSCREEN_SYNAPTICS_DSX

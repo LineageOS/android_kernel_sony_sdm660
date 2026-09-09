@@ -1102,7 +1102,6 @@ struct synaptics_rmi4_f54_handle {
 	struct hrtimer watchdog;
 	struct work_struct timeout_work;
 	struct work_struct test_report_work;
-	struct workqueue_struct *test_report_workqueue;
 	struct synaptics_rmi4_data *rmi4_data;
 };
 
@@ -1998,8 +1997,7 @@ static void test_timeout_work(struct work_struct *work)
 					"%s: Report type not supported by FW\n",
 					__func__);
 		} else {
-			queue_work(f54->test_report_workqueue,
-					&f54->test_report_work);
+			queue_work(system_long_wq, &f54->test_report_work);
 			goto exit;
 		}
 		f54->status = STATUS_ERROR;
@@ -5054,7 +5052,7 @@ static void synaptics_rmi4_test_attn(struct synaptics_rmi4_data *rmi4_data,
 		return;
 
 	if (f54->intr_mask & intr_mask)
-		queue_work(f54->test_report_workqueue, &f54->test_report_work);
+		queue_work(system_long_wq, &f54->test_report_work);
 
 	return;
 }
@@ -5127,8 +5125,6 @@ static int synaptics_rmi4_test_init(struct synaptics_rmi4_data *rmi4_data)
 		goto exit_sysfs;
 	}
 
-	f54->test_report_workqueue =
-			create_singlethread_workqueue("test_report_workqueue");
 	INIT_WORK(&f54->test_report_work, test_report_work);
 
 	hrtimer_init(&f54->watchdog, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -5174,8 +5170,7 @@ static void synaptics_rmi4_test_remove(struct synaptics_rmi4_data *rmi4_data)
 	hrtimer_cancel(&f54->watchdog);
 
 	cancel_work_sync(&f54->test_report_work);
-	flush_workqueue(f54->test_report_workqueue);
-	destroy_workqueue(f54->test_report_workqueue);
+	cancel_work_sync(&f54->timeout_work);
 
 	test_remove_sysfs();
 
@@ -5279,8 +5274,7 @@ exit_free_mem:
 	hrtimer_cancel(&f54->watchdog);
 
 	cancel_work_sync(&f54->test_report_work);
-	flush_workqueue(f54->test_report_workqueue);
-	destroy_workqueue(f54->test_report_workqueue);
+	cancel_work_sync(&f54->timeout_work);
 
 	test_remove_sysfs();
 

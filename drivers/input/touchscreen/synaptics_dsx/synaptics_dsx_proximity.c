@@ -416,7 +416,7 @@ static ssize_t synaptics_rmi4_hover_finger_en_store(struct device *dev,
 	if (!prox)
 		return -ENODEV;
 
-	if (kstrtouint(buf, 16, &input) != 1)
+	if (kstrtouint(buf, 16, &input))
 		return -EINVAL;
 
 	if (input == 1)
@@ -467,7 +467,7 @@ static void synaptics_rmi4_prox_attn(struct synaptics_rmi4_data *rmi4_data,
 static int synaptics_rmi4_prox_init(struct synaptics_rmi4_data *rmi4_data)
 {
 	int retval;
-	unsigned char attr_count;
+	int attr_count;
 
 	if (prox) {
 		dev_dbg(rmi4_data->pdev->dev.parent,
@@ -579,7 +579,7 @@ exit:
 
 static void synaptics_rmi4_prox_remove(struct synaptics_rmi4_data *rmi4_data)
 {
-	unsigned char attr_count;
+	int attr_count;
 
 	if (!prox)
 		goto exit;

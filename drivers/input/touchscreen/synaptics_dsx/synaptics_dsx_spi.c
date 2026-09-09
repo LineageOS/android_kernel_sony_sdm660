@@ -34,6 +34,7 @@
 
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/interrupt.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
 #include <linux/delay.h>
@@ -604,13 +605,27 @@ static int synaptics_rmi4_spi_probe(struct spi_device *spi)
 					__func__);
 			return -ENOMEM;
 		}
-		parse_dt(&spi->dev, hw_if.board_data);
+		retval = parse_dt(&spi->dev, hw_if.board_data);
+		if (retval)
+			return retval;
 	}
 #else
 	hw_if.board_data = spi->dev.platform_data;
 #endif
 
 	hw_if.bus_access = &bus_access;
+	if (spi->irq > 0) {
+		hw_if.irq = spi->irq;
+		hw_if.irq_flags = 0;
+	} else if (gpio_is_valid(hw_if.board_data->irq_gpio)) {
+		hw_if.irq = gpio_to_irq(hw_if.board_data->irq_gpio);
+		if (hw_if.irq < 0)
+			return hw_if.irq;
+		hw_if.irq_flags = hw_if.board_data->irq_on_state ?
+				IRQF_TRIGGER_RISING : IRQF_TRIGGER_FALLING;
+	} else {
+		return -EINVAL;
+	}
 
 	spi->bits_per_word = 8;
 	spi->mode = SPI_MODE_3;
