@@ -10,7 +10,7 @@ platforms. The PMIC is connected to the host processor via SPMI bus.
 	Definition: should be one of the below.
 			"qcom,pmi8998-spmi-wled",
 			"qcom,pm8150l-spmi-wled",
-			"qcom,pm6150l-spmi-wled"
+			"qcom,pm6150l-spmi-wled",
 			"qcom,pm660l-spmi-wled"
 
 - reg
@@ -50,30 +50,32 @@ platforms. The PMIC is connected to the host processor via SPMI bus.
 	Value type: <u32>
 	Definition: Brightness value on boot. Default is 2048.
 		    Range of values are:
-		    For pmi8998, it is 0-4095.
-		    For pm8150l, this can vary from 0-4095 or 0-32767 depending
-		    on the brightness control mode. If CABC is enabled, 0-4095
-		    range is used.
+		    For pmi8998 and pm660l, it is 0-4095.
+		    For pm8150l and pm6150l, this can vary from 0-4095 or
+		    0-32767 depending on the brightness control mode. If CABC is
+		    enabled, 0-4095 range is used.
 
 - max-brightness
 	Usage:      optional
 	Value type: <u32>
 	Definition: Maximum brightness level. Allowed values are:
-		    For pmi8998, it is 4095.
-		    For pm8150l, this can be either 4095 or 32767.
+		    For pmi8998 and pm660l, it is 4095.
+		    For pm8150l and pm6150l, this can be either 4095 or 32767.
 		    If CABC is enabled, this is capped to 4095.
 
 - qcom,fs-current-limit
 	Usage:      optional
 	Value type: <u32>
 	Definition: per-string full scale current limit in uA. value from
-		    0 to 30000 with 5000 uA resolution. Default: 25000 uA
+		    0 to 30000 with 2500 uA resolution. Default: 25000 uA
 
 - qcom,boost-current-limit
 	Usage:      optional
 	Value type: <u32>
-	Definition: ILIM threshold in mA. values are 105, 280, 450, 620, 970,
-		    1150, 1300, 1500. Default: 970 mA
+	Definition: ILIM threshold in mA. For WLED4, values are 105, 280, 450,
+		    620, 970, 1150, 1300 and 1500; default is 970 mA. For
+		    WLED5, values are 525 through 1750 in 175 mA steps; default
+		    is 1400 mA.
 
 - qcom,switching-freq
 	Usage:      optional
@@ -86,9 +88,10 @@ platforms. The PMIC is connected to the host processor via SPMI bus.
 - qcom,ovp
 	Usage:      optional
 	Value type: <u32>
-	Definition: Over-voltage protection limit in mV. values are 31100,
-		    29600, 19600, 18100.
-	            Default: 29600 mV
+	Definition: Over-voltage protection limit in mV. WLED4 values are
+		    31100, 29600, 19600 and 18100; default is 29600 mV. WLED5
+		    values are 38500 through 16000 in 1500 mV steps; default is
+		    32500 mV.
 
 - qcom,sync-dly
 	Usage:      optional
@@ -105,7 +108,7 @@ platforms. The PMIC is connected to the host processor via SPMI bus.
 		    0 to 3 respectively. WLED module has four strings of leds
 		    numbered from 0 to 3. Each string of leds are operated
 		    individually. Specify the strings using the bit mask. Any
-		    combination of led strings can be used.
+		    non-zero combination of led strings can be used.
 		    Default value is 15 (b1111).
 
 - qcom,en-cabc
@@ -113,6 +116,13 @@ platforms. The PMIC is connected to the host processor via SPMI bus.
 	Value type: <bool>
 	Definition: Specify if cabc (content adaptive backlight control) is
 		    needed.
+
+- qcom,disp-type-amoled
+	Usage:      optional
+	Value type: <bool>
+	Definition: Specify that the attached display is AMOLED. If omitted,
+		    the display is treated as LCD and WLED4 LCD auto-PFM may be
+		    configured when PMIC revision data is available.
 
 - qcom,ext-pfet-sc-pro-en
 	Usage:      optional
@@ -180,7 +190,7 @@ For wled_torch child subnode,
 	Definition: WLED torch full scale current in mA. This configures the
 		    maximum current allowed for torch device. Allowed values
 		    are from 5 to 60 mA with a step of 5 mA. If not specified,
-		    default value is set to 30 mA.
+		    default value is set to 50 mA.
 
 - qcom,wled-torch-step
 	Usage:      optional
@@ -196,7 +206,7 @@ For wled_torch child subnode,
 	Definition: WLED torch safety timer in ms. This configures the safety
 		    timer to turn off torch automatically after timer expiry.
 		    Allowed values are: 50, 100, 200, 400, 600, 800, 1000 and
-		    1200. If not specified, default value is set to 1200 ms.
+		    1200. If not specified, default value is set to 600 ms.
 
 For wled_flash child subnode,
 
@@ -216,7 +226,7 @@ For wled_flash child subnode,
 	Definition: WLED flash full scale current in mA. This configures the
 		    maximum current allowed for flash device. Allowed values
 		    are from 5 to 60 mA with a step of 5 mA. If not specified,
-		    default value is set to 40 mA.
+		    default value is set to 50 mA.
 
 - qcom,wled-flash-step
 	Usage:      optional
