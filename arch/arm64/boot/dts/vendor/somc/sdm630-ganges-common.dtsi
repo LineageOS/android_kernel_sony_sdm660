@@ -196,24 +196,61 @@
 		/delete-node/ qcom,haptic@c000;
 
 		pm660_haptics: qcom,haptics@c000 {
-			compatible = "qcom,qpnp-haptics";
+			compatible = "qcom,pm660-haptics";
 			reg = <0xc000 0x100>;
 			interrupts = <0x1 0xc0 0x0 IRQ_TYPE_EDGE_BOTH>,
 				     <0x1 0xc0 0x1 IRQ_TYPE_EDGE_BOTH>;
 			interrupt-names = "hap-sc-irq", "hap-play-irq";
-			qcom,pmic-revid = <&pm660_revid>;
-			qcom,pmic-misc  = <&pm660_misc>;
-			qcom,misc-clk-trim-error-reg = <0xf3>;
-			qcom,actuator-type = <1>;
-			qcom,play-mode = "direct";
+
+			qcom,actuator-type = "erm";
 			qcom,vmax-mv = <3000>;
 			qcom,ilim-ma = <800>;
 			qcom,sc-dbc-cycles = <8>;
-			qcom,wave-play-rate-us = <6667>;
+			qcom,play-rate-us = <6667>;
+			qcom,en-ctl3 = <0xff>;
 			qcom,en-brake;
-			qcom,lra-high-z = "opt0";
-			qcom,lra-auto-res-mode = "qwd";
-			qcom,lra-res-cal-period = <4>;
+
+			qcom,erm-play-mode = "direct";
+			qcom,erm-vmax-mode = "fixed";
+			qcom,disable-ff-gain;
+			qcom,direct-idle-guard-periods = <4>;
+			qcom,erm-strength-duration-percent = <65 100 140>;
+
+			wf_0 {
+				/* CLICK */
+				qcom,effect-id = <0>;
+				qcom,erm-direct-duration-ms = <90>;
+			};
+
+			wf_1 {
+				/* DOUBLE CLICK */
+				qcom,effect-id = <1>;
+				qcom,erm-direct-pattern-ms = <70 80 70>;
+			};
+
+			wf_2 {
+				/* TICK */
+				qcom,effect-id = <2>;
+				qcom,erm-direct-duration-ms = <55>;
+			};
+
+			wf_3 {
+				/* THUD */
+				qcom,effect-id = <3>;
+				qcom,erm-direct-duration-ms = <100>;
+			};
+
+			wf_4 {
+				/* POP */
+				qcom,effect-id = <4>;
+				qcom,erm-direct-duration-ms = <70>;
+			};
+
+			wf_5 {
+				/* HEAVY CLICK */
+				qcom,effect-id = <5>;
+				qcom,erm-direct-duration-ms = <150>;
+			};
 		};
 	};
 
