@@ -47,6 +47,7 @@
 #define HAP_EN_BIT			BIT(7)
 
 #define HAP_EN_CTL2_REG(chip)		(chip->base + 0x48)
+#define HAP_EN_CTL3_REG(chip)		(chip->base + 0x4A)
 #define BRAKE_EN_BIT			BIT(0)
 
 #define HAP_AUTO_RES_CTRL_REG(chip)	(chip->base + 0x4B)
@@ -376,6 +377,35 @@ static int qpnp_haptics_read_reg(struct hap_chip *chip, u16 addr, u8 *val,
 	return rc;
 }
 
+static void qpnp_haptics_diag_dump(struct hap_chip *chip, const char *tag)
+{
+	u8 status = 0xff, int_rt = 0xff, en1 = 0xff, en2 = 0xff;
+	u8 en3 = 0xff, ares = 0xff, cfg1 = 0xff, cfg2 = 0xff;
+	u8 sel = 0xff, vmax = 0xff, ilim = 0xff, scdbc = 0xff;
+	u8 rate[2] = { 0xff, 0xff }, play = 0xff;
+
+	qpnp_haptics_read_reg(chip, HAP_STATUS_1_REG(chip), &status, 1);
+	qpnp_haptics_read_reg(chip, HAP_INT_RT_STS_REG(chip), &int_rt, 1);
+	qpnp_haptics_read_reg(chip, HAP_EN_CTL_REG(chip), &en1, 1);
+	qpnp_haptics_read_reg(chip, HAP_EN_CTL2_REG(chip), &en2, 1);
+	qpnp_haptics_read_reg(chip, HAP_EN_CTL3_REG(chip), &en3, 1);
+	qpnp_haptics_read_reg(chip, HAP_AUTO_RES_CTRL_REG(chip), &ares, 1);
+	qpnp_haptics_read_reg(chip, HAP_CFG1_REG(chip), &cfg1, 1);
+	qpnp_haptics_read_reg(chip, HAP_CFG2_REG(chip), &cfg2, 1);
+	qpnp_haptics_read_reg(chip, HAP_SEL_REG(chip), &sel, 1);
+	qpnp_haptics_read_reg(chip, HAP_VMAX_CFG_REG(chip), &vmax, 1);
+	qpnp_haptics_read_reg(chip, HAP_ILIM_CFG_REG(chip), &ilim, 1);
+	qpnp_haptics_read_reg(chip, HAP_SC_DEB_REG(chip), &scdbc, 1);
+	qpnp_haptics_read_reg(chip, HAP_RATE_CFG1_REG(chip), rate, 2);
+	qpnp_haptics_read_reg(chip, HAP_PLAY_REG(chip), &play, 1);
+
+	dev_info(&chip->pdev->dev,
+		 "legacy diag %s: STATUS1=%02x[busy=%d sc=%d] INT_RT=%02x EN1=%02x EN2=%02x EN3=%02x ARES=%02x CFG1=%02x CFG2=%02x SEL=%02x VMAX=%02x ILIM=%02x SCDBC=%02x RATE=%02x/%02x PLAY=%02x\n",
+		 tag, status, !!(status & HAP_BUSY_BIT), !!(status & SC_FLAG_BIT),
+		 int_rt, en1, en2, en3, ares, cfg1, cfg2, sel, vmax, ilim,
+		 scdbc, rate[0], rate[1], play);
+}
+
 static inline bool is_secure(u16 addr)
 {
 	return ((addr & 0xFF) > 0xD0);
@@ -419,6 +449,10 @@ static int qpnp_haptics_write_reg(struct hap_chip *chip, u16 addr, u8 *val,
 
 out:
 	spin_unlock_irqrestore(&chip->bus_lock, flags);
+	if (!rc)
+		dev_info(&chip->pdev->dev,
+			 "legacy wr: reg=0x%04x len=%d data0=0x%02x\n",
+			 addr, len, val[0]);
 	return rc;
 }
 
@@ -447,6 +481,10 @@ static int qpnp_haptics_masked_write_reg(struct hap_chip *chip, u16 addr,
 		pr_debug("wrote to address 0x%x = 0x%x\n", addr, val);
 out:
 	spin_unlock_irqrestore(&chip->bus_lock, flags);
+	if (!rc)
+		dev_info(&chip->pdev->dev,
+			 "legacy rmw: reg=0x%04x mask=0x%02x val=0x%02x\n",
+			 addr, mask, val);
 	return rc;
 }
 
@@ -754,6 +792,10 @@ static int qpnp_haptics_play(struct hap_chip *chip, bool enable)
 			goto out;
 		}
 
+		qpnp_haptics_diag_dump(chip, "play");
+		usleep_range(1000, 1500);
+		qpnp_haptics_diag_dump(chip, "play+1ms");
+
 		if (chip->play_mode == HAP_BUFFER)
 			time_ms = get_buffer_mode_duration(chip);
 		hrtimer_start(&chip->stop_timer,
@@ -777,6 +819,8 @@ static int qpnp_haptics_play(struct hap_chip *chip, bool enable)
 			pr_err("Error in disabling play, rc=%d\n", rc);
 			goto out;
 		}
+
+		qpnp_haptics_diag_dump(chip, "stop");
 
 		if (is_sw_lra_auto_resonance_control(chip)) {
 			if (chip->status_flags & AUTO_RESONANCE_ENABLED)
@@ -805,6 +849,9 @@ static void qpnp_haptics_work(struct work_struct *work)
 
 	enable = atomic_read(&chip->state);
 	pr_debug("state: %d\n", enable);
+	dev_info(&chip->pdev->dev,
+		 "legacy diag work: enable=%d duration_ms=%u vcc_pon=%d\n",
+		 enable, chip->play_time_ms, !!chip->vcc_pon);
 
 	if (chip->vcc_pon && enable && !chip->vcc_pon_enabled) {
 		rc = regulator_enable(chip->vcc_pon);
@@ -2452,6 +2499,13 @@ static int qpnp_haptics_probe(struct platform_device *pdev)
 			rc);
 		goto fail;
 	}
+
+	dev_info(&pdev->dev,
+		 "legacy diag config: subtype=%u actuator=%u play_mode=%u vmax_mv=%u ilim_ma=%u rate_us=%u brake=%d vcc_pon=%d\n",
+		 chip->revid->pmic_subtype, chip->act_type, chip->play_mode,
+		 chip->vmax_mv, chip->ilim_ma, chip->wave_play_rate_us,
+		 chip->en_brake, !!chip->vcc_pon);
+	qpnp_haptics_diag_dump(chip, "probe");
 
 	hrtimer_init(&chip->stop_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	chip->stop_timer.function = hap_stop_timer;
