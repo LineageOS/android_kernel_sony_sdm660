@@ -19,7 +19,8 @@
 &soc {
 	ceihwid {
 		compatible = "ceihwid";
-		ceihwid_vcc-supply = <&pm660l_l6>;
+		vdd-supply = <&pm660l_l6>;
+		fp-detect-gpios = <&tlmm 14 GPIO_ACTIVE_HIGH>;
 	};
 
 	qusb_phy0: qusb@c012000 {
