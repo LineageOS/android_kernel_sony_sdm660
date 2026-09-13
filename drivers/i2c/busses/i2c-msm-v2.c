@@ -21,6 +21,7 @@
 #include <linux/timer.h>
 #include <linux/time.h>
 #include <linux/slab.h>
+#include <linux/mm.h>
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
 #include <linux/i2c.h>
@@ -1099,6 +1100,20 @@ static int i2c_msm_dma_xfer_prepare(struct i2c_msm_ctrl *ctrl)
 		if ((rx->desc_cnt_cur >= I2C_MSM_DMA_RX_SZ) ||
 		    (tx->desc_cnt_cur >= I2C_MSM_DMA_TX_SZ))
 			return -ENOMEM;
+
+		/*
+		 * A buffer without a valid linear mapping, such as one a
+		 * client placed on a vmapped kernel stack, has no meaningful
+		 * physical address. Mapping it silently corrupts memory or
+		 * dies in the swiotlb bounce path, so refuse the transfer and
+		 * point at the client that needs fixing instead.
+		 */
+		if (WARN_ON_ONCE(!virt_addr_valid(data.vrtl_addr))) {
+			dev_err(ctrl->dev,
+			  "client 0x%02x passed a buffer that is not DMA capable buf_vrtl:0x%pK data_len:%d\n",
+			  cur_msg->addr, data.vrtl_addr, buf->len);
+			return -EFAULT;
+		}
 
 		data.phy_addr = dma_map_single(ctrl->dev, data.vrtl_addr,
 						buf->len, buf_dma_dirctn);
